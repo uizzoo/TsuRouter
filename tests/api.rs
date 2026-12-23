@@ -57,10 +57,17 @@ fn full_panel_flow() {
         Some(r#"{"text":"tsubasa://pw@main.example:15300?look=quic&sni=www.bing.com#HK-Tsu\nvless://11111111-2222-3333-4444-555555555555@s.example:443?security=tls&sni=s.example#JP"}"#));
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"added\":1"), "{body}");
-    // Generated Concord YAML contains the tsubasa socks outbound + group.
+    // Generated Concord YAML: one socks5 outbound named after the node.
     let (status, body) = http(port, "GET", "/api/v1/config/concord.yaml", Some(&token), None);
     assert_eq!(status, 200);
     assert!(body.contains("HK-Tsu") && body.contains("socks5"), "{body}");
+    // A second tsubasa node gets its own named socks5 outbound + port.
+    let (status, _) = http(port, "POST", "/api/v1/tsubasa/import", Some(&token),
+        Some(r#"{"text":"tsubasa://pw2@other.example:15300?look=quic&sni=www.bing.com#SG-Tsu"}"#));
+    assert_eq!(status, 200);
+    let (_, body) = http(port, "GET", "/api/v1/config/concord.yaml", Some(&token), None);
+    assert!(body.contains("HK-Tsu") && body.contains("SG-Tsu"), "{body}");
+    assert!(body.contains("21000") && body.contains("21003"), "{body}");
     // State must not leak hashes/secret.
     let (_, body) = http(port, "GET", "/api/v1/state", Some(&token), None);
     assert!(!body.contains("pbkdf2"), "{body}");
@@ -68,5 +75,62 @@ fn full_panel_flow() {
     // Panel HTML is served.
     let (status, body) = http(port, "GET", "/", None, None);
     assert_eq!(status, 200); assert!(body.contains("TsuRouter"));
+    // Defaults: panel on, controller LAN-facing for zashboard.
+    let (_, body) = http(port, "GET", "/api/v1/state", Some(&token), None);
+    let mut v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["settings"]["panelEnabled"], true, "{body}");
+    assert_eq!(v["settings"]["concordController"], "0.0.0.0:19090", "{body}");
+    // Turn the panel off -> bare-core mode: static status page + health only.
+    v["settings"]["panelEnabled"] = serde_json::json!(false);
+    let settings = v["settings"].to_string();
+    assert_eq!(http(port, "PUT", "/api/v1/settings", Some(&token), Some(&settings)).0, 200);
+    let (status, body) = http(port, "GET", "/", None, None);
+    assert_eq!(status, 200); assert!(body.contains("裸核模式"), "{body}");
+    let (status, body) = http(port, "GET", "/api/v1/health", None, None);
+    assert_eq!(status, 200); assert!(body.contains("\"panel\":false"), "{body}");
+    assert_eq!(http(port, "GET", "/api/v1/state", Some(&token), None).0, 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn old_loopback_controller_migrates_to_lan() {
+    let dir = std::env::temp_dir()
+        .join(format!("tsurouter-test-migrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("state.json"),
+        r#"{"settings":{"concordController":"127.0.0.1:19090"}}"#).unwrap();
+    let store = Store::open(&dir).unwrap();
+    let state = store.snapshot();
+    assert_eq!(state.settings.concord_controller, "0.0.0.0:19090");
+    assert!(state.settings.panel_enabled);
+    assert_eq!(state.settings.controller_dial_addr(), "127.0.0.1:19090");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_menu_imports_node_and_shows_zashboard_info() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir()
+        .join(format!("tsurouter-test-menu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tsurouter"))
+        .args(["menu", "--data"]).arg(&dir)
+        .stdin(Stdio::piped()).stdout(Stdio::piped())
+        .spawn().unwrap();
+    child.stdin.take().unwrap()
+        .write_all(b"1
+tsubasa://pw@main.example:15300?look=quic&sni=www.bing.com#HK-Tsu
+5
+0
+")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("已导入 新增 1"), "{text}");
+    assert!(text.contains("zashboard 后端地址: http://<LXC-IP>:19090"), "{text}");
+    let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+    assert!(state.contains("HK-Tsu"), "{state}");
     let _ = std::fs::remove_dir_all(&dir);
 }
