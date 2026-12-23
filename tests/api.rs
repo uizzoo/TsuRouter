@@ -93,7 +93,7 @@ fn full_panel_flow() {
 }
 
 #[test]
-fn old_loopback_controller_migrates_to_lan() {
+fn controller_setting_is_never_rewritten() {
     let dir = std::env::temp_dir()
         .join(format!("tsurouter-test-migrate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -102,7 +102,7 @@ fn old_loopback_controller_migrates_to_lan() {
         r#"{"settings":{"concordController":"127.0.0.1:19090"}}"#).unwrap();
     let store = Store::open(&dir).unwrap();
     let state = store.snapshot();
-    assert_eq!(state.settings.concord_controller, "0.0.0.0:19090");
+    assert_eq!(state.settings.concord_controller, "127.0.0.1:19090");
     assert!(state.settings.panel_enabled);
     assert_eq!(state.settings.controller_dial_addr(), "127.0.0.1:19090");
     let _ = std::fs::remove_dir_all(&dir);
