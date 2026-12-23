@@ -213,6 +213,8 @@ if [ "$GATEWAY" -eq 1 ]; then
   cat > /etc/sysctl.d/99-tsurouter.conf <<'EOF'
 net.ipv4.ip_forward=1
 net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.all.accept_ra=2
+net.ipv6.conf.default.accept_ra=2
 net.ipv4.conf.all.rp_filter=2
 EOF
   sysctl --system >/dev/null || true
