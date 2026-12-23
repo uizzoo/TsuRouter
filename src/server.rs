@@ -37,7 +37,7 @@ impl App {
     }
     fn metrics(&self) -> Value {
         let state = self.store.snapshot();
-        let ctrl = state.settings.concord_controller.clone();
+        let ctrl = state.settings.controller_dial_addr();
         let conns = http_get_json(&ctrl, "/connections", Some(&state.concord_secret))
             .unwrap_or(Value::Null);
         let up_total = conns.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -118,7 +118,7 @@ pub fn serve(app: Arc<App>, addr: &str) -> Result<(), String> {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(5));
             let state = app.store.snapshot();
-            if state.settings.auto_start_cores && !state.admin_password_hash.is_empty() {
+            if state.settings.auto_start_cores {
                 let mut cores = app.cores.lock().unwrap();
                 if !cores.concord.running() {
                     let _ = cores.start_all(&state);
@@ -224,6 +224,20 @@ fn percent_decode(s: &str) -> String {
 fn route(app: &Arc<App>, req: &Request) -> Response {
     let path = req.path.as_str();
     let method = req.method.as_str();
+    // Bare-core mode: panel off, only a minimal status page + health.
+    // Cores keep running; manage via zashboard (controller) and SSH menu.
+    if !app.store.snapshot().settings.panel_enabled {
+        if path == "/api/v1/health" {
+            return Response::ok(json!({"ok": true, "version": env!("CARGO_PKG_VERSION"),
+                "panel": false}));
+        }
+        if method == "GET" && (path == "/" || path == "/status") {
+            // Static page only: no unauthenticated status/metrics leak.
+            let html = "<!doctype html><meta charset=utf-8><title>TsuRouter 裸核模式</title><body style='font-family:sans-serif;background:#0b1020;color:#e8ecf8;padding:2rem'><h2>TsuRouter 裸核模式</h2><p>Web 面板已关闭，核心继续运行。</p><p>日常选节点、看连接、测延迟请用 zashboard（后端为本机 Concord controller，带 secret）。</p><p>导入 tsubasa 节点、查看状态、重新打开面板：SSH 里输入 <code>tr</code>。</p></body>";
+            return Response::text(200, "text/html; charset=utf-8", html);
+        }
+        return Response::err(404, "panel disabled (bare-core mode)");
+    }
     // Static panel (login screen is part of the SPA; data APIs enforce auth).
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") =>
@@ -323,7 +337,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
     let seg: Vec<&str> = req.path.trim_start_matches("/api/v1/").split('/').collect();
     let method = req.method.as_str();
     let body = if method == "GET" { json!({}) } else { req.json().map_err(bad)? };
-    let ctrl = state.settings.concord_controller.clone();
+    let ctrl = state.settings.controller_dial_addr();
     let secret = state.concord_secret.clone();
 
     match (method, seg.as_slice()) {
@@ -688,12 +702,16 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
         ("PUT", ["settings"]) => {
             let settings: RouterSettings = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
-            if !settings.concord_controller.starts_with("127.0.0.1:")
-                && !settings.concord_controller.starts_with("[::1]:") {
-                return Err(bad("Concord controller 必须只监听回环地址"));
-            }
+            let controller_changed =
+                state.settings.concord_controller != settings.concord_controller;
             app.store.update(|s| { s.settings = settings; Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
+            if controller_changed {
+                // Controller bind changes need a Concord restart to take effect.
+                let fresh = app.store.snapshot();
+                let _ = app.cores.lock().unwrap().restart_concord(&fresh);
+            } else {
+                let _ = app.reload_cores();
+            }
             Ok(json!({"ok": true}))
         }
         ("POST", ["auth", "password"]) => {

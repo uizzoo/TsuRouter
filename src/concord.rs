@@ -2,11 +2,13 @@ use crate::model::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// Loopback SOCKS5 endpoint that represents one tsubasa node inside Concord.
-/// This is the joint-routing adapter: Concord owns the single TUN entry and the
-/// rule engine; each tsubasa node runs as a yamabiko SOCKS5 process (TCP as
-/// streams, UDP via UDP ASSOCIATE) and appears as an ordinary outbound, so it
-/// can sit in any policy group next to VLESS/Trojan/SS nodes.
+/// Loopback SOCKS5 endpoint for one tsubasa node inside Concord.
+/// Minimal-intrusion design: the user's YAML only gains one socks5 proxy
+/// per tsubasa node, named after the node (plus those names in the main
+/// group); nothing else in the profile is rewritten for tsubasa. Each
+/// node runs its own yamabiko SOCKS process (TCP as streams, UDP via UDP
+/// ASSOCIATE), so nodes are selected/delay-tested in zashboard like any
+/// other outbound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TsubasaEndpoint {
     pub node_id: String,
@@ -148,7 +150,7 @@ pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
         let mut use_providers: Vec<String> = Vec::new();
         for m in &g.members {
             if let Some(p) = m.strip_prefix("provider:") { use_providers.push(p.to_string()); }
-            else { members.push(m.clone()); }
+            else if !members.contains(m) { members.push(m.clone()); }
         }
         if members.is_empty() && use_providers.is_empty() {
             members = all_nodes.clone();
@@ -176,6 +178,8 @@ pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
     dns_obj.insert("fake-ip-range".into(), json!(dns.fake_ip_range));
     dns_obj.insert("fake-ip-filter".into(), json!(dns.fake_ip_filter));
     dns_obj.insert("default-nameserver".into(), json!(dns.default_nameserver));
+    // Concord refuses respect-rules without proxy-server-nameserver.
+    dns_obj.insert("proxy-server-nameserver".into(), json!(dns.default_nameserver));
     dns_obj.insert("nameserver".into(), json!(dns.nameserver));
     if !dns.fallback.is_empty() { dns_obj.insert("fallback".into(), json!(dns.fallback)); }
     if !dns.nameserver_policy.is_empty() {
@@ -353,6 +357,7 @@ mod tests {
         assert!(yaml.contains("\"AUTO\""));
         assert!(yaml.contains("MATCH,PROXY"));
         assert!(yaml.contains("dns-hijack"));
+        assert!(yaml.contains("proxy-server-nameserver"));
         // Single TUN entry only.
         assert_eq!(yaml.matches("\"tun\":").count(), 1);
     }

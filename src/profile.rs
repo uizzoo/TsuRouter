@@ -77,7 +77,7 @@ pub fn profile_summary(content: &str) -> Result<Value, String> {
     if groups.is_empty() { warnings.push("没有 proxy-groups，将自动生成 PROXY/AUTO/TSUBASA"); }
     if rules == 0 { warnings.push("没有 rules，将自动生成 MATCH 规则"); }
     if map.contains_key("external-controller") {
-        warnings.push("external-controller 将被 TsuRouter 改为回环地址并换上内部 secret（面板代理访问）");
+        warnings.push("external-controller 将被 TsuRouter 接管（局域网开放供 zashboard 使用，secret 由 TsuRouter 管理）");
     }
     if map.get("tun").and_then(|t| t.get("enable")).and_then(|v| v.as_bool()) == Some(true) {
         warnings.push("文件自带 TUN：将保留并补 dns-hijack；请确认与 LXC 网关设置一致");
@@ -104,9 +104,12 @@ const MAIN_GROUP_CANDIDATES: &[&str] = &[
     "GLOBAL", "🔰 选择节点", "Select", "select",
 ];
 
-/// Merge the active YAML profile with TsuRouter-managed tsubasa/manual nodes.
-/// Profile content wins for rules/DNS/groups/providers; TsuRouter owns the
-/// controller secret, loopback binding and tsubasa injection.
+/// Merge the active YAML profile with the tsubasa socks5 outbounds.
+/// Minimal intrusion for compatibility: profile content wins for
+/// rules/DNS/TUN/groups/providers; TsuRouter only adds one socks5 proxy
+/// per tsubasa node (named after the node), puts those names in the
+/// injection group(s), and takes over the controller (LAN-facing for
+/// zashboard, secret managed here).
 pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<String, String> {
     let mut root = parse_profile_yaml(&profile.content)?;
     let s = &state.settings;
@@ -138,20 +141,17 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
     }
     root.insert("proxies".into(), Value::Array(proxies));
 
-    // --- groups: profile groups + TSUBASA group + injection ---
+    // --- groups: profile groups untouched except TSUBASA membership ---
     let mut groups: Vec<Value> = arr(&root, "proxy-groups").into_iter().cloned().collect();
     let group_names: Vec<String> = groups.iter()
         .filter_map(|g| g.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
         .collect();
-    if !tsubasa_names.is_empty() && !group_names.iter().any(|g| g == "TSUBASA") {
-        groups.push(json!({"name": "TSUBASA", "type": "select", "proxies": tsubasa_names}));
-    }
     if groups.is_empty() {
         let all: Vec<String> = taken.iter().cloned().collect();
         groups.push(json!({"name": "AUTO", "type": "url-test", "proxies": all,
             "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50}));
         groups.push(json!({"name": "PROXY", "type": "select",
-            "proxies": ["AUTO", "TSUBASA", "DIRECT"]}));
+            "proxies": ["AUTO", "DIRECT"]}));
     }
     // Decide injection targets.
     let inject: Vec<String> = if !profile.inject_groups.is_empty() {
@@ -169,18 +169,13 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
     for g in groups.iter_mut() {
         let Some(obj) = g.as_object_mut() else { continue };
         let gname = obj.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-        if gname == "TSUBASA" { continue; }
-        let mut members: Vec<Value> = obj.get("proxies")
-            .and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let has = |members: &[Value], name: &str| members.iter()
-            .any(|m| m.as_str() == Some(name));
-        if inject.contains(&gname) {
-            // Direct tsubasa names first-class in the main group, plus TSUBASA.
+        if inject.contains(&gname) && !tsubasa_names.is_empty() {
+            let mut members: Vec<Value> = obj.get("proxies")
+                .and_then(|v| v.as_array()).cloned().unwrap_or_default();
             for name in &tsubasa_names {
-                if !has(&members, name) { members.push(json!(name)); }
-            }
-            if !tsubasa_names.is_empty() && !has(&members, "TSUBASA") {
-                members.push(json!("TSUBASA"));
+                if !members.iter().any(|m| m.as_str() == Some(name.as_str())) {
+                    members.push(json!(name));
+                }
             }
             obj.insert("proxies".into(), Value::Array(members));
         }
@@ -257,20 +252,29 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
             "fake-ip-range": state.dns.fake_ip_range,
             "fake-ip-filter": state.dns.fake_ip_filter,
             "default-nameserver": state.dns.default_nameserver,
+            "proxy-server-nameserver": state.dns.default_nameserver,
             "nameserver": state.dns.nameserver, "fallback": state.dns.fallback,
             "respect-rules": state.dns.respect_rules,
         }));
     }
-    // TUN: keep the file's (补 dns-hijack), else add the single-entry default.
-    if s.tun_enable {
+    // Concord refuses respect-rules without proxy-server-nameserver:
+    // fill it from the profile's own default-nameserver when missing.
+    if let Some(dns) = root.get_mut("dns").and_then(|d| d.as_object_mut()) {
+        let respect = dns.get("respect-rules").and_then(|v| v.as_bool()).unwrap_or(false);
+        let missing = dns.get("proxy-server-nameserver")
+            .map(|v| v.as_array().map(|a| a.is_empty()).unwrap_or(true))
+            .unwrap_or(true);
+        if respect && missing {
+            let fill = dns.get("default-nameserver").cloned()
+                .unwrap_or_else(|| json!(state.dns.default_nameserver));
+            dns.insert("proxy-server-nameserver".into(), fill);
+        }
+    }
+    // TUN: the file's own tun block is left exactly as written; only a
+    // profile without one gets the single-entry default.
+    if s.tun_enable && !root.contains_key("tun") {
         match root.get_mut("tun").and_then(|t| t.as_object_mut()) {
-            Some(tun) => {
-                tun.entry("enable".to_string()).or_insert_with(|| json!(true));
-                tun.entry("dns-hijack".to_string())
-                    .or_insert_with(|| json!(s.tun_dns_hijack));
-                tun.entry("strict-route".to_string())
-                    .or_insert_with(|| json!(s.tun_strict_route));
-            }
+            Some(_) => {}
             None => {
                 root.insert("tun".into(), json!({
                     "enable": true, "device": s.tun_device, "stack": s.tun_stack,
@@ -346,9 +350,9 @@ rules:
         let profile = ProfileFile { id: "p1".into(), name: "airport".into(),
             content: SAMPLE.into(), ..Default::default() };
         let yaml = render_with_profile(&st, &profile).unwrap();
-        // tsubasa outbound + TSUBASA group + injected into main select group
-        assert!(yaml.contains("\"HK-Tsu\""), "{yaml}");
-        assert!(yaml.contains("\"TSUBASA\""));
+        // One socks5 outbound named after the node, in the main group.
+        assert_eq!(yaml.matches("\"HK-Tsu\"").count(), 2, "{yaml}");
+        assert!(!yaml.contains("TSUBASA"), "{yaml}");
         assert!(yaml.contains("socks5"));
         // Profile rules/providers preserved verbatim
         assert!(yaml.contains("RULE-SET,cn-domain,DIRECT"));
@@ -357,8 +361,8 @@ rules:
         assert!(yaml.contains("\"behavior\": \"domain\""), "{yaml}");
         assert!(!yaml.contains("<<"), "{yaml}");
         assert!(yaml.contains("MATCH,🚀 节点选择"));
-        // Controller forced to loopback with internal secret
-        assert!(yaml.contains("127.0.0.1:19090"));
+        // Controller taken over: LAN-facing for zashboard, TsuRouter secret
+        assert!(yaml.contains("0.0.0.0:19090"));
         assert!(yaml.contains("sekret"));
         // Rendered output is itself valid YAML
         let reparsed = parse_profile_yaml(&yaml).unwrap();

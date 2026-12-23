@@ -18,6 +18,12 @@ impl Store {
         if state.concord_secret.is_empty() {
             state.concord_secret = crate::auth::random_token();
         }
+        // Migration: <=0.1.2 defaulted the Concord controller to loopback.
+        // The controller is now LAN-facing (secret-protected) for zashboard.
+        // Only the exact old default is migrated; a custom address is kept.
+        if state.settings.concord_controller == "127.0.0.1:19090" {
+            state.settings.concord_controller = "0.0.0.0:19090".into();
+        }
         let store = Self { dir: dir.to_path_buf(), state: Arc::new(RwLock::new(state)) };
         store.save()?;
         Ok(store)
@@ -29,8 +35,23 @@ impl Store {
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            // The SSH menu/CLI is often run as root while the service runs as
+            // the tsurouter user. Preserve the data directory's ownership so
+            // a root-run menu cannot lock the service out of its own state.
+            if let (Ok(tmp_meta), Ok(dir_meta)) =
+                (std::fs::metadata(&tmp), std::fs::metadata(&self.dir)) {
+                if tmp_meta.uid() != dir_meta.uid() || tmp_meta.gid() != dir_meta.gid() {
+                    let owner = format!("{}:{}", dir_meta.uid(), dir_meta.gid());
+                    let status = std::process::Command::new("chown")
+                        .arg(&owner).arg(&tmp).status()
+                        .map_err(|e| format!("chown state.json 失败: {e}"))?;
+                    if !status.success() {
+                        return Err(format!("chown state.json 为 {owner} 失败"));
+                    }
+                }
+            }
         }
         std::fs::rename(&tmp, self.dir.join("state.json")).map_err(|e| e.to_string())
     }

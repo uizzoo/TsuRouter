@@ -130,8 +130,8 @@ pub struct ProfileFile {
     pub source: String,
     pub url: String,
     pub interval_secs: u64,
-    /// Groups that receive tsubasa node names directly. Empty = auto
-    /// (main select group + a generated TSUBASA group).
+    /// Groups that receive the tsubasa socks5 outbounds (one per node,
+    /// named after the node). Empty = auto (main select group).
     pub inject_groups: Vec<String>,
     pub last_updated_unix: Option<u64>,
     pub last_error: Option<String>,
@@ -221,9 +221,28 @@ pub struct RouterSettings {
     // Core binaries (managed as child processes, never bundled)
     pub concord_bin: String,
     pub yamabiko_bin: String,
-    pub concord_controller: String, // loopback only
+    pub concord_controller: String, // LAN-facing for zashboard, secret-protected
+    pub panel_enabled: bool, // false = bare-core mode, minimal status page only
     pub yamabiko_port_base: u16,
     pub auto_start_cores: bool,
+}
+impl RouterSettings {
+    /// Address TsuRouter itself dials to reach the Concord controller.
+    /// The controller normally binds 0.0.0.0/[::] for zashboard on the LAN;
+    /// dialing the unspecified address is not portable, so use loopback.
+    pub fn controller_dial_addr(&self) -> String {
+        if let Ok(addr) = self.concord_controller.parse::<std::net::SocketAddr>() {
+            if addr.ip().is_unspecified() {
+                let ip: std::net::IpAddr = if addr.is_ipv6() {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                };
+                return std::net::SocketAddr::new(ip, addr.port()).to_string();
+            }
+        }
+        self.concord_controller.clone()
+    }
 }
 impl Default for RouterSettings {
     fn default() -> Self { Self {
@@ -239,7 +258,7 @@ impl Default for RouterSettings {
         china_direct: true, block_quic_udp443: false,
         concord_bin: "/usr/lib/tsurouter/bin/concord".into(),
         yamabiko_bin: "/usr/lib/tsurouter/bin/yamabiko".into(),
-        concord_controller: "127.0.0.1:19090".into(),
+        concord_controller: "0.0.0.0:19090".into(), panel_enabled: true,
         yamabiko_port_base: 21000, auto_start_cores: true,
     } }
 }
@@ -288,6 +307,12 @@ impl AppState {
         v
     }
     pub fn validate(&self) -> Result<(), String> {
+        let controller: std::net::SocketAddr = self.settings.concord_controller.parse()
+            .map_err(|_| format!("Concord controller 地址无效: {}（应为 IP:端口，如 0.0.0.0:19090）",
+                self.settings.concord_controller))?;
+        if controller.port() == 0 {
+            return Err("Concord controller 端口不能为 0".into());
+        }
         let mut seen = std::collections::HashSet::new();
         for name in self.tsubasa_nodes.iter().map(|n| &n.name)
             .chain(self.proxy_nodes.iter().map(|n| &n.name))

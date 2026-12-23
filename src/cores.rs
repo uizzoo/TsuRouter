@@ -114,7 +114,9 @@ impl CoreManager {
         let eps = tsubasa_endpoints(state);
         let ydir = self.dir.join("yamabiko");
         std::fs::create_dir_all(&ydir).map_err(|e| e.to_string())?;
-        for (node, ep) in state.tsubasa_nodes.iter().filter(|n| n.enabled).zip(&eps) {
+        for ep in &eps {
+            let Some(node) = state.tsubasa_nodes.iter().find(|n| n.id == ep.node_id)
+                else { continue };
             let path = ydir.join(format!("{}.toml", ep.node_id));
             std::fs::write(&path, render_yamabiko_toml(node, ep)).map_err(|e| e.to_string())?;
             #[cfg(unix)]
@@ -149,6 +151,18 @@ impl CoreManager {
                 "-d".into(), self.concord_home().to_string_lossy().into_owned(),
             ], &[])?;
         }
+        Ok(validation)
+    }
+    /// Restart only Concord (e.g. controller bind address changed; SIGHUP
+    /// reload cannot be relied on to rebind the controller listener).
+    pub fn restart_concord(&mut self, state: &AppState) -> Result<Value, String> {
+        let validation = self.render_all(state)?;
+        self.sync_yamabiko(state)?;
+        self.concord.stop();
+        self.concord.spawn(&state.settings.concord_bin, &[
+            "run".into(), "-c".into(), self.concord_config_path().to_string_lossy().into_owned(),
+            "-d".into(), self.concord_home().to_string_lossy().into_owned(),
+        ], &[])?;
         Ok(validation)
     }
     fn sync_yamabiko(&mut self, state: &AppState) -> Result<(), String> {

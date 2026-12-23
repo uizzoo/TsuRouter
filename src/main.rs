@@ -13,7 +13,7 @@ USAGE:\n  tsurouter serve [--data DIR] [--listen ADDR]   (default data /var/lib/
   tsurouter import-profile [--data DIR] [--activate] <file.yaml> [name]\n\
   tsurouter list-profiles [--data DIR]           list managed YAML profile files\n\
   tsurouter hash-password                        read password from stdin, print PBKDF2 record\n\
-  tsurouter backup [--data DIR]                  print backup JSON (contains secrets!)\n");
+  tsurouter backup [--data DIR]                  print backup JSON (contains secrets!)\n  tsurouter menu [--data DIR]                    interactive SSH menu\n");
     std::process::exit(2);
 }
 
@@ -37,7 +37,7 @@ fn main() {
                 &std::env::var("TSUROUTER_LISTEN").unwrap_or_else(|_| "0.0.0.0:9091".into()));
             let app = App::new(store.clone());
             let state: AppState = store.snapshot();
-            if state.settings.auto_start_cores && !state.admin_password_hash.is_empty() {
+            if state.settings.auto_start_cores {
                 if let Err(e) = app.cores.lock().unwrap().start_all(&state) {
                     eprintln!("core start deferred: {e}");
                 }
@@ -123,6 +123,8 @@ fn main() {
             }
             Ok(())
         }),
+
+        "menu" => run(&|store| menu(store)),
         "hash-password" => {
             use std::io::Read;
             let mut pw = String::new();
@@ -137,4 +139,117 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+fn menu(store: &Store) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    loop {
+        let state = store.snapshot();
+        println!("\n=== TsuRouter 菜单 ===");
+        println!("面板: {} | controller: {} (zashboard 用, secret 见下)",
+            if state.settings.panel_enabled { "开" } else { "关(裸核)" },
+            state.settings.concord_controller);
+        println!("tsubasa 节点 {} 个, YAML 配置 {} 个{}", state.tsubasa_nodes.len(),
+            state.profiles.len(),
+            if state.active_profile_id.is_some() { " (已激活)" } else { "" });
+        println!("1) 导入 tsubasa 节点链接");
+        println!("2) 查看节点");
+        println!("3) 导入并激活 YAML 配置文件");
+        println!("4) 查看状态/诊断");
+        println!("5) 显示 zashboard 连接信息 (controller + secret)");
+        println!("6) 开关 Web 面板 (当前: {})", if state.settings.panel_enabled { "开" } else { "关" });
+        println!("7) 渲染检查 Concord 配置 (不写正式配置)");
+        println!("0) 退出");
+        print!("选择: "); std::io::stdout().flush().ok();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 { break; }
+        let ask = |prompt: &str| -> String {
+            print!("{prompt}"); std::io::stdout().flush().ok();
+            let mut l = String::new();
+            std::io::stdin().lock().read_line(&mut l).ok();
+            l.trim().to_string()
+        };
+        match line.trim() {
+            "1" => {
+                let link = ask("粘贴 tsubasa:// 链接: ");
+                let (nodes, _, errs) = tsurouter::tsubasa::parse_mixed_subscription(&link);
+                if nodes.is_empty() {
+                    println!("没有解析到 tsubasa 节点, 错误: {:?}", errs);
+                } else {
+                    let mut added = (0, 0);
+                    store.update(|s| { added = tsurouter::tsubasa::import_tsubasa_nodes(s, nodes, "menu"); Ok(()) })?;
+                    println!("已导入 新增 {} / 更新 {} 个节点{}", added.0, added.1,
+                        if errs.is_empty() { String::new() } else { format!(", 错误: {:?}", errs) });
+                    println!("重启服务生效: systemctl restart tsurouter");
+                }
+            }
+            "2" => for n in &state.tsubasa_nodes {
+                println!("- {} {} look={} paths={} {}", n.name, n.server, n.look,
+                    n.advanced.paths.unwrap_or(4), if n.enabled { "启用" } else { "停用" });
+            },
+            "3" => {
+                let file = ask("YAML 文件路径: ");
+                let content = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("读取 {file} 失败: {e}"))?;
+                let summary = tsurouter::profile::profile_summary(&content)?;
+                let filename = std::path::Path::new(&file).file_name()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "profile.yaml".into());
+                let profile = tsurouter::model::ProfileFile {
+                    id: tsurouter::tsubasa::new_id("prof"),
+                    name: filename.clone(), filename, content,
+                    source: "path".into(), ..Default::default() };
+                let id = profile.id.clone();
+                store.update(|s| { s.profiles.push(profile);
+                    s.active_profile_id = Some(id.clone()); Ok(()) })?;
+                println!("已激活: {summary}\n重启服务生效: systemctl restart tsurouter");
+            }
+            "4" => {
+                println!("{}", serde_json::to_string_pretty(
+                    &tsurouter::cores::diagnostics(&state)).unwrap());
+                // Live checks against the running cores (separate process).
+                let ctrl = state.settings.controller_dial_addr();
+                match tsurouter::cores::http_get_json(&ctrl, "/version",
+                        Some(&state.concord_secret)) {
+                    Ok(v) => println!("Concord controller ({ctrl}): 可达, version={}",
+                        v.get("version").and_then(|x| x.as_str()).unwrap_or("?")),
+                    Err(e) => println!("Concord controller ({ctrl}): 不可达 ({e})"),
+                }
+                for ep in tsurouter::concord::tsubasa_endpoints(&state) {
+                    match tsurouter::cores::http_get_json(
+                            &format!("127.0.0.1:{}", ep.control_port), "/status", None) {
+                        Ok(v) => println!("yamabiko {} (socks 127.0.0.1:{}): 控制面可达 active={} version={}",
+                            ep.name, ep.socks_port,
+                            v.get("active").and_then(|x| x.as_str()).unwrap_or("?"),
+                            v.get("version").and_then(|x| x.as_str()).unwrap_or("?")),
+                        Err(e) => println!("yamabiko {} (socks 127.0.0.1:{}): 控制面不可达 ({e})",
+                            ep.name, ep.socks_port),
+                    }
+                }
+            }
+            "5" => {
+                let bind = &state.settings.concord_controller;
+                let port = bind.rsplit(':').next().unwrap_or("19090");
+                println!("zashboard 后端地址: http://<LXC-IP>:{port}  (controller 监听 {bind})");
+                println!("secret: {}", state.concord_secret);
+                println!("注意: secret 不要截图外发; 能拿到它的人可通过 controller 控制节点切换。");
+            }
+            "6" => {
+                let now_on = !state.settings.panel_enabled;
+                store.update(|s| { s.settings.panel_enabled = now_on; Ok(()) })?;
+                println!("面板已{}, 重启服务生效: systemctl restart tsurouter",
+                    if now_on { "打开" } else { "关闭 (裸核模式, zashboard + 本菜单管理)" });
+            }
+            "7" => {
+                let yaml = tsurouter::concord::render_concord_yaml(&state)?;
+                println!("渲染 OK, {} bytes, controller={}, socks5 出口 {} 个",
+                    yaml.len(), state.settings.concord_controller,
+                    yaml.matches("\"type\": \"socks5\"").count());
+            }
+            "0" | "" => break,
+            _ => println!("无效选择"),
+        }
+    }
+    Ok(())
 }
