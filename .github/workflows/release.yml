@@ -25,7 +25,7 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/tsurouter dist/tsurouter-${{ matrix.target }}
           tar --exclude=target --exclude=dist --exclude=.git -czf dist/TsuRouter-${{ github.ref_name }}-source.tar.gz .
-          cd dist && sha256sum * > SHA256SUMS
+          cd dist && sha256sum tsurouter-${{ matrix.target }} > SHA256SUMS-${{ matrix.target }}
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
