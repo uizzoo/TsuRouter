@@ -202,9 +202,12 @@ function editTsubasa(id) {
   const sni = prompt("sni 伪装域名", n.sni); if (sni == null) return;
   const paths = prompt("paths 多路径 1-8", n.advanced?.paths ?? 4); if (paths == null) return;
   const fec = prompt("FEC 残余丢包目标", n.advanced?.fecTarget ?? 0.001); if (fec == null) return;
-  const adv = { ...n.advanced, paths: Number(paths), fecTarget: Number(fec) };
+  const ip = prompt("内层 IP (tun-addr, 空=默认 10.9.0.2/24)", n.ip ?? ""); if (ip == null) return;
+  const hop = prompt("hop 间隔 (如 10m, 空=关)", n.advanced?.hop ?? ""); if (hop == null) return;
+  const adv = { ...n.advanced, paths: Number(paths), fecTarget: Number(fec),
+    hop: hop.trim() ? hop.trim() : null };
   api(`/api/v1/tsubasa/nodes/${id}`, { method: "PUT",
-    body: { ...n, name, server, transport, look, sni, advanced: adv } })
+    body: { ...n, name, server, transport, look, sni, ip: ip.trim(), advanced: adv } })
     .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
 }
 function editProxy(id) {
