@@ -222,6 +222,6 @@ fi
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo
 echo "完成。面板(开启时): http://${IP:-<LXC-IP>}:9091  （首次打开设置管理员密码）"
-echo "zashboard 后端: http://${IP:-<LXC-IP>}:19090 （secret 在 SSH 菜单里看: 输入 tr 选 5）"
+echo "zashboard 后端: 用你 YAML 里 external-controller 的端口连 http://${IP:-<LXC-IP>}:<端口> （secret 在 SSH 菜单里看: 输入 tr 选 5）"
 echo "SSH 交互菜单: 输入 tr （导入 tsubasa 节点/YAML、查看状态、开关面板）"
 echo "把局域网设备的网关与 DNS 指向本机 IP，即可作为旁路由使用。"
