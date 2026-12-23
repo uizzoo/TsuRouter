@@ -216,10 +216,21 @@ impl CoreManager {
 
 pub fn core_version(bin: &str) -> Option<String> {
     if !std::path::Path::new(bin).exists() { return None; }
-    let out = Command::new(bin).arg("-version").output()
-        .or_else(|_| Command::new(bin).arg("--version").output()).ok()?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    text.lines().next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    // Concord uses --version, yamabiko -version; a wrong flag may still
+    // exit with an error line, so only accept successful invocations.
+    for flag in ["--version", "-version"] {
+        if let Ok(out) = Command::new(bin).arg(flag).output() {
+            if out.status.success() {
+                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr));
+                if let Some(line) = text.lines().next()
+                    .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    return Some(line);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Minimal HTTP/1.1 client for loopback control APIs (Concord / yamabiko).
