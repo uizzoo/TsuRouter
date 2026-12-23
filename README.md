@@ -1,17 +1,20 @@
 # TsuRouter
 
 一体化旁路由管理系统：把 **tsubasa 隧道节点**与 **Concord（Clash 规则引擎）**
-放进同一个策略组、同一个 Web 面板，运行在 **Proxmox VE + Debian 12/13 LXC**
+放进同一个策略组，运行在 **Proxmox VE + Debian 12/13 LXC**
 （优先非特权容器）。后端与面板均为 Rust 单二进制（面板内嵌，无外部 CDN）。
 
 > 目标体验：类似 OpenClash 的规则分流 + 类似 TsuXray 的 tsubasa 原生节点管理。
+> 日常选节点/看连接/测延迟用 zashboard；TsuRouter 面板只负责导入 tsubasa
+> 节点与管理 YAML 配置，可随时关闭裸核运行，SSH 里也有交互菜单。
 
 ## 架构（一句话）
 
-**单一透明代理入口**：只有 Concord 创建 TUN 并做规则/DNS 分流；每个 tsubasa
-节点运行一个 yamabiko **SOCKS5 模式**进程（无第二个 TUN，TCP 走 streams、
-UDP 走 SOCKS UDP ASSOCIATE），在 Concord 里表现为一个普通 `socks5` 出口，
-因此能与 VLESS/Trojan/SS 等节点一起出现在统一策略组中自由切换。
+**单一透明代理入口**：只有 Concord 创建 TUN 并做规则/DNS 分流。每个
+tsubasa 节点在 Concord 配置里对应一个同名的 `socks5` 出口（指向各自的
+yamabiko SOCKS5 模式进程，无第二个 TUN，TCP 走 streams、UDP 走 SOCKS
+UDP ASSOCIATE），并加入主策略组；除此之外不改你的配置，兼容性最高。
+节点选择、测延迟都在 zashboard 里和普通节点一起完成。
 
 ```
 LAN 设备 ──网关/DNS──▶ LXC: Concord TUN（规则/DNS/策略组）
@@ -31,17 +34,24 @@ LAN 设备 ──网关/DNS──▶ LXC: Concord TUN（规则/DNS/策略组）
   VMess、SOCKS5、HTTP 链接导入；Clash 订阅走 proxy-provider。
 - **YAML 配置文件管理**：上传/粘贴/URL 导入完整的 mihomo/Concord YAML
   （自带订阅 provider、节点、策略组、规则、DNS），校验摘要、激活/停用/
-  在线更新；激活后保留文件内容，并把 tsubasa 节点注入主策略组与生成的
-  `TSUBASA` 组。示例见 [examples/profile.yaml](examples/profile.yaml)。
-- **联合分流**：统一策略组（select/url-test/fallback/load-balance/smart），
-  tsubasa 与普通节点混排；规则、私有网段/CN 直连、fake-ip DNS、respect-rules。
+  在线更新；激活后保留文件内容，只添加每个 tsubasa 节点对应的同名
+  socks5 节点并加入主策略组。示例见 [examples/profile.yaml](examples/profile.yaml)。
+- **联合分流**：策略组里 tsubasa 节点与普通节点一起选；规则、私有网段/CN
+  直连、fake-ip DNS、respect-rules。
 - **透明代理**：Concord TUN（TCP/UDP、IPv4/IPv6、DNS hijack）、局域网网关
   nftables/sysctl 方案、防路由循环（回环绑定 + routing-mark + strict-route）。
-- **面板**：实时上下行速度图表、连接列表、节点延迟、tsubasa RTT/残余丢包/
-  FEC 补回/带宽估计、日志、核心启停/重载、备份恢复、诊断。
+- **面板（可关）**：导入/管理 tsubasa 节点与 Concord YAML 配置、实时速度、
+  tsubasa RTT/残余丢包/FEC 补回、日志、核心启停、备份恢复、诊断。面板有
+  开关：关闭后裸核运行，只留静态状态页；重新打开走 SSH 菜单。
+- **zashboard 日常管理**：Concord controller 对局域网开放（`0.0.0.0:19090`，
+  带 secret），选节点、看连接、测延迟全在 zashboard，tsubasa 节点就在
+  策略组里和普通节点一起选。secret 在 SSH 菜单里查看。
+- **SSH 交互菜单**：输入 `tr`（即 `tsurouter menu`） 导入 tsubasa 节点/YAML、查看节点与
+  核心状态、显示 zashboard 连接信息、开关面板。
 - **安全**：管理员/只读双账号（PBKDF2-HMAC-SHA256）、会话 Cookie
-  （HttpOnly/SameSite=Strict）、CSRF 请求头、登录限速、Concord controller
-  仅回环且 secret 不下发浏览器、状态文件 0600。
+  （HttpOnly/SameSite=Strict）、CSRF 请求头、登录限速、状态文件 0600。
+  Concord controller 对局域网开放供 zashboard 使用，靠随机 secret 鉴权
+  （secret 不下发浏览器，只在 SSH 菜单显示，勿外发；不要把 19090 映射到公网）。
 - **API**：REST `/api/v1/*` + WebSocket `/api/v1/ws` 实时指标（见下）。
 
 ## 快速开始（Debian LXC）
@@ -51,11 +61,13 @@ LAN 设备 ──网关/DNS──▶ LXC: Concord TUN（规则/DNS/策略组）
 
 ```bash
 git clone https://github.com/uizzoo/TsuRouter.git tsurouter && cd tsurouter
-sudo bash scripts/install.sh --from-source --gateway
+bash scripts/install.sh --gateway
 # yamabiko/tsubasa 为非商业许可，安装时会要求确认；也可 --skip-cores 后手动放核心
 ```
 
-打开 `http://<LXC-IP>:9091`，首次设置管理员密码，导入节点即可。
+打开 `http://<LXC-IP>:9091`，首次设置管理员密码，导入 tsubasa 节点与
+YAML 配置；或在 SSH 里输入 `tr` 导入。日常管理把 zashboard
+后端指向 `http://<LXC-IP>:19090`（secret 在菜单选 5 查看）。
 局域网设备把网关与 DNS 指向 LXC 的 IP。
 
 本地开发运行：
