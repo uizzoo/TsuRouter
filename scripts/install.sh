@@ -99,6 +99,27 @@ else
   mv -f "$PREFIX/tsurouter.new" "$PREFIX/tsurouter"
 fi
 
+# SSH menu / CLI entry point: `tsurouter menu`, shortcut: bare `tr`
+ln -sf "$PREFIX/tsurouter" /usr/local/bin/tsurouter
+cat > /usr/local/bin/tr <<'TREOF'
+#!/bin/sh
+# TsuRouter shortcut: bare `tr` in a terminal opens the SSH menu.
+# With arguments (or piped stdin) it falls through to the system tr(1),
+# so scripts that use tr keep working unchanged.
+if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+  exec /usr/lib/tsurouter/tsurouter menu
+fi
+if [ "$1" = "menu" ]; then
+  exec /usr/lib/tsurouter/tsurouter menu
+fi
+for real in /usr/bin/tr /bin/tr; do
+  [ -x "$real" ] && exec "$real" "$@"
+done
+echo "tr: system tr not found" >&2
+exit 127
+TREOF
+chmod 0755 /usr/local/bin/tr
+
 # Download a GitHub release asset matching a python regex, verify SHA256SUMS.
 fetch_core() {
   local repo="$1" version="$2" pattern="$3" dest="$4"
@@ -200,5 +221,7 @@ fi
 
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo
-echo "完成。面板: http://${IP:-<LXC-IP>}:9091  （首次打开设置管理员密码）"
+echo "完成。面板(开启时): http://${IP:-<LXC-IP>}:9091  （首次打开设置管理员密码）"
+echo "zashboard 后端: http://${IP:-<LXC-IP>}:19090 （secret 在 SSH 菜单里看: 输入 tr 选 5）"
+echo "SSH 交互菜单: 输入 tr （导入 tsubasa 节点/YAML、查看状态、开关面板）"
 echo "把局域网设备的网关与 DNS 指向本机 IP，即可作为旁路由使用。"

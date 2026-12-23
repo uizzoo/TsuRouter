@@ -11,4 +11,5 @@ fi
 systemctl stop tsurouter 2>/dev/null || true
 "$SCRIPT_DIR/install.sh" --accept-noncommercial "$@"
 systemctl restart tsurouter 2>/dev/null || true
-echo "更新完成。面板: http://$(hostname -I | awk '{print $1}'):9091"
+echo "更新完成。面板(开启时): http://$(hostname -I | awk '{print $1}'):9091"
+echo "zashboard 后端: http://$(hostname -I | awk '{print $1}'):19090 （secret: 输入 tr 选 5）"

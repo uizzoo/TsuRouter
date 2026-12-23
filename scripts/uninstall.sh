@@ -6,6 +6,11 @@ systemctl disable --now tsurouter 2>/dev/null || true
 rm -f /etc/systemd/system/tsurouter.service /etc/sysctl.d/99-tsurouter.conf
 systemctl daemon-reload 2>/dev/null || true
 rm -rf /usr/lib/tsurouter
+rm -f /usr/local/bin/tsurouter
+# Remove the `tr` shortcut only if it is ours.
+if grep -q "TsuRouter shortcut" /usr/local/bin/tr 2>/dev/null; then
+  rm -f /usr/local/bin/tr
+fi
 if [ "${1:-}" = "--purge" ]; then
   rm -rf /var/lib/tsurouter
   userdel tsurouter 2>/dev/null || true
