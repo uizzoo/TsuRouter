@@ -43,15 +43,16 @@ LAN 设备 ──网关/DNS──▶ LXC: Concord TUN（规则/DNS/策略组）
 - **面板（可关）**：导入/管理 tsubasa 节点与 Concord YAML 配置、实时速度、
   tsubasa RTT/残余丢包/FEC 补回、日志、核心启停、备份恢复、诊断。面板有
   开关：关闭后裸核运行，只留静态状态页；重新打开走 SSH 菜单。
-- **zashboard 日常管理**：Concord controller 对局域网开放（`0.0.0.0:19090`，
-  带 secret），选节点、看连接、测延迟全在 zashboard，tsubasa 节点就在
-  策略组里和普通节点一起选。secret 在 SSH 菜单里查看。
+- **zashboard 日常管理**：选节点、看连接、测延迟全在 zashboard，tsubasa
+  节点就在策略组里和普通节点一起选。controller 端口和 secret 完全按你
+  YAML 里写的来，TsuRouter 不改（未激活 YAML 时才用面板设置，默认
+  `0.0.0.0:19090`）。secret 在 SSH 菜单里查看。
 - **SSH 交互菜单**：输入 `tr`（即 `tsurouter menu`） 导入 tsubasa 节点/YAML、查看节点与
   核心状态、显示 zashboard 连接信息、开关面板。
 - **安全**：管理员/只读双账号（PBKDF2-HMAC-SHA256）、会话 Cookie
   （HttpOnly/SameSite=Strict）、CSRF 请求头、登录限速、状态文件 0600。
-  Concord controller 对局域网开放供 zashboard 使用，靠随机 secret 鉴权
-  （secret 不下发浏览器，只在 SSH 菜单显示，勿外发；不要把 19090 映射到公网）。
+  Concord controller 的监听与 secret 按你的 YAML 原样（secret 不下发浏览器，
+  只在 SSH 菜单显示，勿外发；不要把 controller 端口映射到公网）。
 - **API**：REST `/api/v1/*` + WebSocket `/api/v1/ws` 实时指标（见下）。
 
 ## 快速开始（Debian LXC）
@@ -67,7 +68,7 @@ bash scripts/install.sh --gateway
 
 打开 `http://<LXC-IP>:9091`，首次设置管理员密码，导入 tsubasa 节点与
 YAML 配置；或在 SSH 里输入 `tr` 导入。日常管理把 zashboard
-后端指向 `http://<LXC-IP>:19090`（secret 在菜单选 5 查看）。
+后端指向你 YAML 里 `external-controller` 的端口（secret 在菜单选 5 查看）。
 局域网设备把网关与 DNS 指向 LXC 的 IP。
 
 本地开发运行：
