@@ -62,7 +62,7 @@ echo "== 安装依赖 =="
 export DEBIAN_FRONTEND=noninteractive
 echo "更新软件源（网络慢时可能需要几分钟）…"
 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
-apt-get install -y curl ca-certificates nftables iproute2 python3 tar unzip
+apt-get install -y curl ca-certificates nftables iproute2 python3 tar unzip openssl
 
 id tsurouter >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin tsurouter
 install -d -o tsurouter -g tsurouter -m 0700 "$DATA_DIR" "$PREFIX/bin"
