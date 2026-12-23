@@ -85,11 +85,18 @@ else
   ASSET="tsurouter-${ARCH}-unknown-linux-gnu"
   BASE="https://github.com/uizzoo/TsuRouter/releases/latest/download"
   echo "下载预编译二进制 $ASSET …"
-  curl -fL --retry 3 -o "$PREFIX/tsurouter" "$BASE/$ASSET"
-  if curl -fsL -o /tmp/tsurouter-SHA256SUMS "$BASE/SHA256SUMS"; then
-    (cd "$PREFIX" && grep " $ASSET\$" /tmp/tsurouter-SHA256SUMS | sed "s| $ASSET\$| tsurouter|" | sha256sum -c -)
+  # Download to a temp file and rename over the target: overwriting a
+  # running binary fails with "Text file busy", rename does not.
+  curl -fL --retry 3 -o "$PREFIX/tsurouter.new" "$BASE/$ASSET"
+  if curl -fsL -o /tmp/tsurouter-SHA256SUMS "$BASE/SHA256SUMS-${ARCH}-unknown-linux-gnu"; then
+    if grep -q " $ASSET\$" /tmp/tsurouter-SHA256SUMS; then
+      (cd "$PREFIX" && grep " $ASSET\$" /tmp/tsurouter-SHA256SUMS | sed "s| $ASSET\$| tsurouter.new|" | sha256sum -c -)
+    else
+      echo "警告: SHA256SUMS 中没有 $ASSET 条目，跳过校验"
+    fi
   fi
-  chmod 0755 "$PREFIX/tsurouter"
+  chmod 0755 "$PREFIX/tsurouter.new"
+  mv -f "$PREFIX/tsurouter.new" "$PREFIX/tsurouter"
 fi
 
 # Download a GitHub release asset matching a python regex, verify SHA256SUMS.
