@@ -57,23 +57,27 @@ UDP/DNS/长连接/切换必须在真实 LXC + 真实链路上验证，见 roadma
 2. 激活后渲染 Concord 配置时：
    - 保留文件内的 `proxies`、`proxy-providers`、`proxy-groups`、
      `rule-providers`、`rules`、`dns`、`tun` 及其余顶层键；
-   - 注入每个 tsubasa 节点为 socks5 出口，生成 `TSUBASA` select 组，
-     并把 tsubasa 节点名 + `TSUBASA` 注入主选择组（或用户指定的注入组）；
+   - 每个 tsubasa 节点添加一个同名的 socks5 出口，并把节点名加入主选择组
+     （或用户指定的注入组）；不生成额外策略组；
    - 追加面板手动添加的普通节点（重名跳过）；
-   - 强制 `external-controller` 为回环、`secret` 为内部随机值；
-   - 缺失的 `dns`/`tun`/`profile` 等由面板设置补齐；文件自带 TUN 时
-     补 `dns-hijack`/`strict-route`。
+   - 强制 `external-controller` 为局域网监听（默认 `0.0.0.0:19090`，供
+     zashboard 使用）、`secret` 为 TsuRouter 随机值（SSH 菜单查看）；
+   - 缺失的 `dns`/`tun`/`profile` 等由面板设置补齐；文件自带的 `dns`/`tun`
+     原样保留不改（仅 respect-rules 缺 proxy-server-nameserver 时补齐，
+     否则 Concord 拒绝配置）。
 3. URL 型 YAML 可一键更新（重新拉取 → 校验 → 重载）；上传型重新上传。
 4. 未激活任何 YAML 时，用面板自建的节点/组/规则/DNS 生成配置。
 
 YAML 中 `type: tsubasa` 的条目 Concord 不认识，摘要会警告；tsubasa
-节点请用 `tsubasa://` 链接在面板单独导入，再由注入机制进入策略组。
+节点请用 `tsubasa://` 链接在面板单独导入，再以同名 socks5 出口进入策略组。
 
 ## 进程与状态
 
-- `tsurouter`（Rust 单二进制）：面板/API/WebSocket、状态
+- `tsurouter`（Rust 单二进制）：面板/API/WebSocket（面板可关，关后裸核
+  运行只留静态状态页）、SSH 交互菜单（`tr` / `tsurouter menu`）、状态
   （`state.json`，0600，原子写）、配置生成、核心进程监管
-  （崩溃看门狗、日志环形缓冲、SIGHUP 重载）。
+  （崩溃看门狗、日志环形缓冲、SIGHUP 重载）。日常选节点/连接/延迟走
+  zashboard 连 Concord controller（局域网 + secret）。
 - `concord`、`yamabiko`：独立子进程，配置由 TsuRouter 生成到数据目录
   （`concord.yaml`、`yamabiko/<node>.toml`，0600 含密码）。
 - 核心二进制不打包进仓库：安装脚本从官方 Releases 下载并校验
