@@ -223,7 +223,22 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
     // --- ownership overrides: controller, secret, routing mark ---
     root.insert("external-controller".into(), json!(s.concord_controller));
     root.insert("secret".into(), json!(state.concord_secret));
-    root.entry("routing-mark".to_string()).or_insert_with(|| json!(s.routing_mark));
+    // Concord refuses a routing-mark that is neither 0 nor the
+    // auto-redirect output mark when TUN route address sets are used
+    // (every core connection then carries the output mark). Align it.
+    let tun = root.get("tun");
+    let auto_redirect = tun.and_then(|t| t.get("auto-redirect"))
+        .and_then(|v| v.as_bool()).unwrap_or(false);
+    let has_addr_sets = tun.map(|t| t.get("route-address-set").is_some()
+        || t.get("route-exclude-address-set").is_some()).unwrap_or(false);
+    if auto_redirect && has_addr_sets {
+        let output_mark = tun.and_then(|t| t.get("auto-redirect-output-mark"))
+            .cloned().unwrap_or_else(|| json!(0x2024));
+        root.insert("routing-mark".into(), output_mark);
+    } else {
+        root.entry("routing-mark".to_string())
+            .or_insert_with(|| json!(s.routing_mark));
+    }
     root.entry("mixed-port".to_string()).or_insert_with(|| json!(s.mixed_port));
     root.entry("allow-lan".to_string()).or_insert_with(|| json!(s.allow_lan));
     root.entry("mode".to_string()).or_insert_with(|| json!(s.mode));
