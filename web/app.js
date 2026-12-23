@@ -1,0 +1,479 @@
+"use strict";
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+let state = null, metrics = null, setupRequired = false;
+const history = { down: [], up: [] };
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden");
+  setTimeout(() => t.classList.add("hidden"), 3200);
+}
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    method: opts.method || "GET",
+    headers: { "Content-Type": "application/json", "X-TsuRouter": "1" },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function fmtRate(n) {
+  if (!n) return "0 B/s";
+  const u = ["B/s", "KB/s", "MB/s", "GB/s"]; let i = 0;
+  while (n >= 1024 && i < 3) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + " " + u[i];
+}
+const fmtBytes = n => fmtRate(n).replace("/s", "");
+
+async function boot() {
+  const health = await api("/api/v1/health");
+  setupRequired = health.setupRequired;
+  try {
+    await api("/api/v1/auth/me");
+    showApp();
+  } catch {
+    $("#login").classList.remove("hidden");
+    if (setupRequired) {
+      $("#login-hint").textContent = "首次使用：设置管理员密码";
+      $("#login-btn").textContent = "设置并登录";
+    }
+  }
+}
+$("#login-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const password = $("#login-password").value;
+  try {
+    if (setupRequired) await api("/api/v1/auth/setup", { method: "POST", body: { password } });
+    await api("/api/v1/auth/login", { method: "POST", body: { password } });
+    $("#login").classList.add("hidden");
+    showApp();
+  } catch (err) { $("#login-error").textContent = err.message; }
+});
+$("#logout").onclick = async () => {
+  await api("/api/v1/auth/logout", { method: "POST", body: {} }).catch(() => {});
+  location.reload();
+};
+
+async function showApp() {
+  $("#app").classList.remove("hidden");
+  await refreshState();
+  connectWs();
+  setInterval(() => { if (!metrics) refreshMetrics(); }, 3000);
+}
+async function refreshState() {
+  state = await api("/api/v1/state");
+  renderAll();
+}
+async function refreshMetrics() {
+  try { onMetrics(await api("/api/v1/metrics")); } catch {}
+}
+function connectWs() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/api/v1/ws`);
+  ws.onmessage = e => { try { onMetrics(JSON.parse(e.data)); } catch {} };
+  ws.onclose = () => setTimeout(connectWs, 3000);
+}
+function onMetrics(m) {
+  metrics = m;
+  $("#speed-down").textContent = fmtRate(m.downloadRate);
+  $("#speed-up").textContent = fmtRate(m.uploadRate);
+  $("#conn-count").textContent = `${m.connectionCount} 连接`;
+  $("#traffic-total").textContent =
+    `累计 ↓ ${fmtBytes(m.downloadTotal)} · ↑ ${fmtBytes(m.uploadTotal)}`;
+  history.down.push(m.downloadRate); history.up.push(m.uploadRate);
+  if (history.down.length > 60) { history.down.shift(); history.up.shift(); }
+  drawChart(); renderCores(); renderConnections();
+}
+function drawChart() {
+  const c = $("#chart"); if (!c) return;
+  const ctx = c.getContext("2d"), W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  const max = Math.max(1024, ...history.down, ...history.up);
+  const line = (data, color) => {
+    ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 2;
+    data.forEach((v, i) => {
+      const x = i / 59 * W, y = H - 8 - (v / max) * (H - 24);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+  };
+  line(history.down, "#5eead4"); line(history.up, "#818cf8");
+  ctx.fillStyle = "#93a0c2"; ctx.font = "13px system-ui";
+  ctx.fillText(`↓ ${fmtRate(history.down.at(-1) || 0)}   ↑ ${fmtRate(history.up.at(-1) || 0)}`, 10, 18);
+}
+function renderCores() {
+  if (!metrics) return;
+  const cores = metrics.cores || {};
+  const conc = cores.concord || {};
+  $("#core-status").textContent =
+    `Concord ${conc.running ? "运行中" : "未运行"}${cores.concordVersion ? " · " + cores.concordVersion : ""}`;
+  $("#core-detail").innerHTML = `
+    <p>Concord：<span class="badge">${conc.running ? "running" : "stopped"}</span>
+    ${conc.pid ? `PID ${conc.pid}` : ""} ${conc.lastError ? `<span class="error">${esc(conc.lastError)}</span>` : ""}</p>
+    <p class="muted">yamabiko：${esc(cores.yamabikoVersion || "未检测到二进制")}</p>`;
+  const rows = (cores.tsubasa || []).map(n => {
+    const m = n.metrics || {};
+    return `<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
+      <td>${n.process?.running ? "运行中" : "未运行"}</td>
+      <td>${m.rtt_ms != null ? Number(m.rtt_ms).toFixed(0) + " ms" : "—"}</td>
+      <td>${m.loss_pct != null ? Number(m.loss_pct).toFixed(3) + "%" : "—"}</td>
+      <td>${m.recovered ?? "—"}</td>
+      <td>${m.btlbw_mbps != null ? Number(m.btlbw_mbps).toFixed(1) + " Mbps" : "—"}</td></tr>`;
+  }).join("");
+  $("#tsubasa-detail").innerHTML = rows
+    ? `<table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th></tr>${rows}</table>`
+    : `<p class="muted">还没有 tsubasa 节点，导入一条 tsubasa:// 链接试试。</p>`;
+}
+function renderConnections() {
+  if (!metrics) return;
+  const list = metrics.connections || [];
+  $("#connections").innerHTML = list.length ? `<table>
+    <tr><th>目标</th><th>链路</th><th>规则</th><th>↓/↑</th><th></th></tr>
+    ${list.slice(0, 200).map(c => `<tr>
+      <td>${esc(c.metadata?.host || c.metadata?.destinationIP || "")}:${esc(c.metadata?.destinationPort || "")}</td>
+      <td>${esc((c.chains || []).join(" → "))}</td><td>${esc(c.rule || "")}</td>
+      <td>${fmtBytes(c.download || 0)} / ${fmtBytes(c.upload || 0)}</td>
+      <td><button data-close-conn="${esc(c.id)}">断开</button></td></tr>`).join("")}</table>`
+    : `<p class="muted">暂无连接（Concord 未运行或无流量）。</p>`;
+  $$("[data-close-conn]").forEach(b => b.onclick = async () => {
+    await api(`/api/v1/connections/${b.dataset.closeConn}`, { method: "DELETE" });
+    toast("已断开");
+  });
+}
+
+function renderAll() {
+  if (!state) return;
+  renderNodes(); renderGroups(); renderSubs(); renderProfiles();
+  $("#rules-text").value = (state.rules || []).join("\n");
+  $("#dns-mode").value = state.dns.enhancedMode;
+  $("#dns-ns").value = (state.dns.nameserver || []).join("\n");
+  $("#dns-fallback").value = (state.dns.fallback || []).join("\n");
+  $("#dns-respect").checked = state.dns.respectRules;
+  $("#dns-ipv6").checked = state.dns.ipv6;
+  $("#set-tun").checked = state.settings.tunEnable;
+  $("#set-gateway").checked = state.settings.lanGateway;
+  $("#set-cn").checked = state.settings.chinaDirect;
+  $("#set-quic").checked = state.settings.blockQuicUdp443;
+  $("#set-mode").value = state.settings.mode;
+}
+function nodeTable(nodes, kind) {
+  const filter = ($("#node-filter").value || "").toLowerCase();
+  const rows = nodes.filter(n => n.name.toLowerCase().includes(filter)).map(n => `
+    <tr><td><span class="badge ${kind === "tsubasa" ? "tsu" : ""}">${kind}</span> <b>${esc(n.name)}</b></td>
+    <td>${esc(n.server || n.config?.server || "")}${n.config?.port ? ":" + n.config.port : ""}</td>
+    <td>${esc(n.transport || n.kind || "")}${n.look ? " · look=" + esc(n.look) : ""}${n.obfs ? " · obfs" : ""}</td>
+    <td>${n.enabled ? "启用" : "禁用"}</td>
+    <td><button data-delay="${esc(n.name)}">测延迟</button>
+        <button data-edit-${kind}="${esc(n.id)}">编辑</button>
+        <button data-del-${kind}="${esc(n.id)}">删除</button></td></tr>`).join("");
+  return rows ? `<table><tr><th>名称</th><th>服务器</th><th>协议</th><th>状态</th><th></th></tr>${rows}</table>`
+    : `<p class="muted">暂无节点。</p>`;
+}
+function renderNodes() {
+  $("#tsubasa-nodes").innerHTML = nodeTable(state.tsubasaNodes, "tsubasa");
+  $("#proxy-nodes").innerHTML = nodeTable(state.proxyNodes, "proxy");
+  $$("[data-delay]").forEach(b => b.onclick = async () => {
+    b.textContent = "测试中…";
+    try {
+      const r = await api(`/api/v1/nodes/${encodeURIComponent(b.dataset.delay)}/delay`);
+      b.textContent = `${r.delay ?? "?"} ms`;
+    } catch (e) { b.textContent = "失败"; toast(e.message); }
+  });
+  $$("[data-del-tsubasa]").forEach(b => b.onclick = () => del(`/api/v1/tsubasa/nodes/${b.dataset.delTsubasa}`));
+  $$("[data-del-proxy]").forEach(b => b.onclick = () => del(`/api/v1/proxy/nodes/${b.dataset.delProxy}`));
+  $$("[data-edit-tsubasa]").forEach(b => b.onclick = () => editTsubasa(b.dataset.editTsubasa));
+  $$("[data-edit-proxy]").forEach(b => b.onclick = () => editProxy(b.dataset.editProxy));
+}
+async function del(path) {
+  if (!confirm("确定删除？")) return;
+  await api(path, { method: "DELETE" }); toast("已删除"); refreshState();
+}
+function editTsubasa(id) {
+  const n = state.tsubasaNodes.find(x => x.id === id); if (!n) return;
+  const name = prompt("名称", n.name); if (name == null) return;
+  const server = prompt("服务器 host:port", n.server); if (server == null) return;
+  const transport = prompt("transport: udp/tcp/faketcp/faketcp-auto/auto", n.transport); if (transport == null) return;
+  const look = prompt("look: 空/quic/tls", n.look); if (look == null) return;
+  const sni = prompt("sni 伪装域名", n.sni); if (sni == null) return;
+  const paths = prompt("paths 多路径 1-8", n.advanced?.paths ?? 4); if (paths == null) return;
+  const fec = prompt("FEC 残余丢包目标", n.advanced?.fecTarget ?? 0.001); if (fec == null) return;
+  const adv = { ...n.advanced, paths: Number(paths), fecTarget: Number(fec) };
+  api(`/api/v1/tsubasa/nodes/${id}`, { method: "PUT",
+    body: { ...n, name, server, transport, look, sni, advanced: adv } })
+    .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
+}
+function editProxy(id) {
+  const n = state.proxyNodes.find(x => x.id === id); if (!n) return;
+  const text = prompt("Concord 节点 JSON（config 字段）", JSON.stringify(n.config, null, 2));
+  if (text == null) return;
+  try {
+    const config = JSON.parse(text);
+    api(`/api/v1/proxy/nodes/${id}`, { method: "PUT", body: { ...n, config } })
+      .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
+  } catch { toast("JSON 格式错误"); }
+}
+function allMembers() {
+  return [...state.tsubasaNodes.map(n => n.name), ...state.proxyNodes.map(n => n.name),
+    ...state.groups.map(g => g.name), "DIRECT", "REJECT",
+    ...state.subscriptions.filter(s => s.kind === "concord").map(s => "provider:" + s.name)];
+}
+function renderGroups() {
+  $("#groups").innerHTML = state.groups.map(g => `
+    <div class="card"><h3>${esc(g.name)} <span class="badge">${esc(g.kind)}</span></h3>
+      <div>${(g.members.length ? g.members : allMembers()).map(m =>
+        `<span class="member ${g.selected === m ? "selected" : ""}"
+          data-select-group="${esc(g.name)}" data-member="${esc(m)}">${esc(m)}</span>`).join("")}
+      </div>
+      <div class="row" style="margin-top:.6rem">
+        <button data-edit-group="${esc(g.id)}">编辑成员/类型</button>
+        <button data-del-group="${esc(g.id)}">删除</button>
+      </div></div>`).join("");
+  $$("[data-select-group]").forEach(el => el.onclick = async () => {
+    try {
+      await api(`/api/v1/groups/${encodeURIComponent(el.dataset.selectGroup)}/select`,
+        { method: "PUT", body: { member: el.dataset.member } });
+      toast(`已切换 ${el.dataset.selectGroup} → ${el.dataset.member}`);
+      refreshState();
+    } catch (e) { toast(e.message); }
+  });
+  $$("[data-del-group]").forEach(b => b.onclick = () => del(`/api/v1/groups/${b.dataset.delGroup}`));
+  $$("[data-edit-group]").forEach(b => b.onclick = () => {
+    const g = state.groups.find(x => x.id === b.dataset.editGroup); if (!g) return;
+    const kind = prompt("类型 select/url-test/fallback/load-balance/smart", g.kind); if (kind == null) return;
+    const members = prompt(`成员（逗号分隔，可选: ${allMembers().join(", ")}）`, g.members.join(","));
+    if (members == null) return;
+    api(`/api/v1/groups/${g.id}`, { method: "PUT", body: { ...g, kind,
+      members: members.split(",").map(s => s.trim()).filter(Boolean) } })
+      .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
+  });
+}
+function renderSubs() {
+  $("#subscriptions").innerHTML = state.subscriptions.length ? `<table>
+    <tr><th>名称</th><th>类型</th><th>地址</th><th>更新</th><th></th></tr>
+    ${state.subscriptions.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.kind)}</td>
+      <td class="muted">${esc(s.url)}</td>
+      <td>${s.lastUpdatedUnix ? new Date(s.lastUpdatedUnix * 1000).toLocaleString() : "—"}</td>
+      <td><button data-refresh-sub="${esc(s.id)}">更新</button>
+          <button data-del-sub="${esc(s.id)}">删除</button></td></tr>`).join("")}</table>`
+    : `<p class="muted">暂无订阅。</p>`;
+  $$("[data-del-sub]").forEach(b => b.onclick = () => del(`/api/v1/subscriptions/${b.dataset.delSub}`));
+  $$("[data-refresh-sub]").forEach(b => b.onclick = async () => {
+    b.textContent = "更新中…";
+    try { await api(`/api/v1/subscriptions/${b.dataset.refreshSub}/refresh`, { method: "POST", body: {} });
+      toast("订阅已更新"); refreshState();
+    } catch (e) { toast(e.message); b.textContent = "更新"; }
+  });
+}
+
+function renderProfiles() {
+  const el = $("#profiles"); if (!el || !state) return;
+  const list = state.profiles || [];
+  el.innerHTML = list.length ? `<table>
+    <tr><th>文件</th><th>内容</th><th>状态</th><th></th></tr>
+    ${list.map(p => {
+      const s = p.summary || {};
+      const active = state.activeProfileId === p.id;
+      return `<tr><td><b>${esc(p.name)}</b><br><span class="muted">${esc(p.filename)} · ${esc(p.source)}</span></td>
+        <td>${s.proxyCount ?? "?"} 节点 · ${(s.groups || []).length} 策略组 ·
+            ${(s.providers || []).length} 订阅 provider · ${s.ruleCount ?? "?"} 规则
+            ${(s.warnings || []).map(w => `<br><span class="muted">⚠ ${esc(w)}</span>`).join("")}</td>
+        <td>${active ? '<span class="badge tsu">已激活</span>' : "未激活"}</td>
+        <td>${active
+          ? `<button data-deactivate-profile>停用</button>`
+          : `<button data-activate-profile="${esc(p.id)}">激活</button>`}
+          ${p.url ? `<button data-refresh-profile="${esc(p.id)}">更新</button>` : ""}
+          <button data-edit-profile="${esc(p.id)}">编辑注入组</button>
+          <button data-del-profile="${esc(p.id)}">删除</button></td></tr>`;
+    }).join("")}</table>`
+    : `<p class="muted">还没有 YAML 配置文件。上传你的 mihomo/Concord YAML 后激活即可。</p>`;
+  $$("[data-activate-profile]").forEach(b => b.onclick = async () => {
+    try { await api(`/api/v1/profiles/${b.dataset.activateProfile}/activate`,
+        { method: "POST", body: {} });
+      toast("YAML 配置已激活，tsubasa 节点已注入策略组"); refreshState(); }
+    catch (e) { toast(e.message); }
+  });
+  $$("[data-deactivate-profile]").forEach(b => b.onclick = async () => {
+    await api("/api/v1/profiles/deactivate", { method: "POST", body: {} });
+    toast("已停用 YAML 配置，回到面板自建规则"); refreshState();
+  });
+  $$("[data-refresh-profile]").forEach(b => b.onclick = async () => {
+    b.textContent = "更新中…";
+    try { await api(`/api/v1/profiles/${b.dataset.refreshProfile}/refresh`,
+        { method: "POST", body: {} });
+      toast("YAML 订阅已更新"); refreshState(); }
+    catch (e) { toast(e.message); b.textContent = "更新"; }
+  });
+  $$("[data-del-profile]").forEach(b => b.onclick = () =>
+    del(`/api/v1/profiles/${b.dataset.delProfile}`));
+  $$("[data-edit-profile]").forEach(b => b.onclick = async () => {
+    const p = (state.profiles || []).find(x => x.id === b.dataset.editProfile);
+    if (!p) return;
+    const groups = prompt(
+      "把 tsubasa 节点直接注入哪些策略组？逗号分隔，留空=自动（主选择组 + TSUBASA 组）",
+      (p.injectGroups || []).join(","));
+    if (groups == null) return;
+    try {
+      const full = await api(`/api/v1/profiles/${p.id}`);
+      await api(`/api/v1/profiles/${p.id}`, { method: "PUT", body: {
+        ...full, injectGroups: groups.split(",").map(s => s.trim()).filter(Boolean) } });
+      toast("已保存"); refreshState();
+    } catch (e) { toast(e.message); }
+  });
+}
+async function importProfile(body) {
+  const r = await api("/api/v1/profiles", { method: "POST", body: { ...body, activate: true } });
+  const s = r.summary || {};
+  toast(`YAML 已激活：${s.proxyCount ?? "?"} 节点 · ${(s.groups || []).length} 策略组 · ${s.ruleCount ?? "?"} 规则`);
+  refreshState();
+}
+$("#upload-profile").onclick = async () => {
+  const file = $("#profile-file").files[0];
+  if (!file) { toast("先选择 YAML 文件"); return; }
+  try {
+    const content = await file.text();
+    await importProfile({ name: file.name.replace(/\.(ya?ml|txt)$/i, ""),
+      filename: file.name, content, source: "upload" });
+  } catch (e) { toast(e.message); }
+};
+$("#import-profile-url").onclick = async () => {
+  const url = $("#profile-url").value.trim();
+  if (!url) { toast("先填写 YAML 订阅 URL"); return; }
+  try { await importProfile({ name: "YAML 订阅", filename: "subscription.yaml", url, source: "url" }); }
+  catch (e) { toast(e.message); }
+};
+$("#paste-profile").onclick = async () => {
+  const content = $("#profile-paste").value.trim();
+  if (!content) { toast("先粘贴 YAML 内容"); return; }
+  try { await importProfile({ name: "粘贴的 YAML", filename: "pasted.yaml", content, source: "upload" }); }
+  catch (e) { toast(e.message); }
+};
+
+// navigation
+$$("#nav button").forEach(b => b.onclick = () => {
+  $$("#nav button").forEach(x => x.classList.toggle("active", x === b));
+  $$(".view").forEach(v => v.classList.toggle("hidden", v.id !== "view-" + b.dataset.view));
+  $("#view-title").textContent = b.textContent;
+  if (b.dataset.view === "logs") loadLogs();
+  if (b.dataset.view === "system") loadDiag();
+});
+async function loadLogs() {
+  const r = await api("/api/v1/logs");
+  $("#logs").textContent = (r.logs || []).join("\n") || "暂无日志";
+}
+async function loadDiag() {
+  $("#diagnostics").textContent = JSON.stringify(await api("/api/v1/system/diagnostics"), null, 2);
+}
+$("#refresh-logs").onclick = loadLogs;
+$("#refresh-diag").onclick = loadDiag;
+$("#node-filter").oninput = renderNodes;
+
+$("#import-btn").onclick = async () => {
+  try {
+    const r = await api("/api/v1/tsubasa/import",
+      { method: "POST", body: { text: $("#import-text").value } });
+    toast(`导入完成：tsubasa +${r.added}/~${r.updated}，普通节点 +${r.proxyAdded}` +
+      (r.errors?.length ? `，${r.errors.length} 条失败` : ""));
+    refreshState();
+  } catch (e) { toast(e.message); }
+};
+$("#add-tsubasa").onclick = async () => {
+  const link = prompt("粘贴 tsubasa:// 链接，或留空手动填写");
+  if (link) {
+    try { await api("/api/v1/tsubasa/import", { method: "POST", body: { text: link } });
+      toast("已导入"); refreshState(); } catch (e) { toast(e.message); }
+    return;
+  }
+  const name = prompt("名称"); if (!name) return;
+  const server = prompt("服务器 host:port"); if (!server) return;
+  const password = prompt("密码"); if (password == null) return;
+  try {
+    await api("/api/v1/tsubasa/nodes", { method: "POST",
+      body: { name, server, password, transport: "udp", look: "quic", sni: "www.bing.com" } });
+    toast("已添加"); refreshState();
+  } catch (e) { toast(e.message); }
+};
+$("#add-proxy").onclick = async () => {
+  const link = prompt("粘贴 vless:// / trojan:// / ss:// / vmess:// 链接"); if (!link) return;
+  try { await api("/api/v1/tsubasa/import", { method: "POST", body: { text: link } });
+    toast("已导入"); refreshState(); } catch (e) { toast(e.message); }
+};
+$("#export-tsubasa").onclick = async () => {
+  const r = await api("/api/v1/tsubasa/export");
+  await navigator.clipboard.writeText((r.links || []).join("\n")).catch(() => {});
+  toast("tsubasa 链接已复制到剪贴板（含密码，勿分享）");
+};
+$("#add-group").onclick = async () => {
+  const name = prompt("策略组名称"); if (!name) return;
+  const kind = prompt("类型 select/url-test/fallback/load-balance/smart", "select"); if (!kind) return;
+  try { await api("/api/v1/groups", { method: "POST", body: { name, kind, members: [] } });
+    toast("已创建（成员为空时自动包含全部节点）"); refreshState(); }
+  catch (e) { toast(e.message); }
+};
+$("#add-sub").onclick = async () => {
+  const name = prompt("订阅名称"); if (!name) return;
+  const url = prompt("订阅 URL"); if (!url) return;
+  const kind = prompt("类型 concord（Clash 订阅）/ tsubasa（tsubasa:// 列表）", "concord"); if (!kind) return;
+  try { await api("/api/v1/subscriptions", { method: "POST", body: { name, url, kind } });
+    toast("已添加"); refreshState(); } catch (e) { toast(e.message); }
+};
+$("#save-rules").onclick = async () => {
+  const rules = $("#rules-text").value.split("\n").map(s => s.trim()).filter(Boolean);
+  try { await api("/api/v1/rules", { method: "PUT", body: { rules } });
+    toast("规则已保存并重载"); } catch (e) { toast(e.message); }
+};
+$("#save-dns").onclick = async () => {
+  const dns = { ...state.dns, enhancedMode: $("#dns-mode").value,
+    nameserver: $("#dns-ns").value.split("\n").map(s => s.trim()).filter(Boolean),
+    fallback: $("#dns-fallback").value.split("\n").map(s => s.trim()).filter(Boolean),
+    respectRules: $("#dns-respect").checked, ipv6: $("#dns-ipv6").checked };
+  try { await api("/api/v1/dns", { method: "PUT", body: dns }); toast("DNS 已保存"); refreshState(); }
+  catch (e) { toast(e.message); }
+};
+$("#save-settings").onclick = async () => {
+  const settings = { ...state.settings, tunEnable: $("#set-tun").checked,
+    lanGateway: $("#set-gateway").checked, chinaDirect: $("#set-cn").checked,
+    blockQuicUdp443: $("#set-quic").checked, mode: $("#set-mode").value };
+  try { await api("/api/v1/settings", { method: "PUT", body: settings });
+    toast("设置已保存"); refreshState(); } catch (e) { toast(e.message); }
+};
+$("#show-plan").onclick = async () => {
+  const plan = await api("/api/v1/system/transparent-plan");
+  const el = $("#plan"); el.classList.remove("hidden");
+  el.textContent = Object.entries(plan).map(([k, v]) => `## ${k}\n${v}`).join("\n");
+};
+for (const [id, action] of [["#core-start", "start"], ["#core-stop", "stop"], ["#core-reload", "reload"]]) {
+  $(id).onclick = async () => {
+    try { await api(`/api/v1/cores/${action}`, { method: "POST", body: {} });
+      toast("核心操作完成"); refreshMetrics(); }
+    catch (e) { toast(e.message); }
+  };
+}
+$("#backup-btn").onclick = async () => {
+  const r = await api("/api/v1/backup");
+  const blob = new Blob([r.backup], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "tsurouter-backup.json"; a.click();
+};
+$("#restore-btn").onclick = async () => {
+  try { await api("/api/v1/backup/restore",
+      { method: "POST", body: { backup: $("#restore-text").value } });
+    toast("备份已恢复"); refreshState(); } catch (e) { toast(e.message); }
+};
+$("#change-password").onclick = async () => {
+  try { await api("/api/v1/auth/password",
+      { method: "POST", body: { password: $("#new-password").value, which: "admin" } });
+    toast("管理员密码已修改"); } catch (e) { toast(e.message); }
+};
+$("#set-viewer").onclick = async () => {
+  try { await api("/api/v1/auth/password",
+      { method: "POST", body: { password: $("#viewer-password").value, which: "viewer" } });
+    toast("只读密码已设置"); } catch (e) { toast(e.message); }
+};
+$("#show-yaml").onclick = async () => {
+  const r = await api("/api/v1/config/concord.yaml");
+  const el = $("#yaml"); el.classList.remove("hidden"); el.textContent = r.yaml;
+};
+boot().catch(e => { $("#login").classList.remove("hidden"); $("#login-error").textContent = e.message; });

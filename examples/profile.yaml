@@ -1,0 +1,74 @@
+# Example mihomo/Concord YAML you can upload in TsuRouter:
+# 面板 → 订阅 → YAML 配置文件 → 上传并激活。
+# TsuRouter keeps proxies/providers/groups/rules/dns below, injects your
+# tsubasa nodes into 🚀 节点选择 and a generated TSUBASA group, and takes
+# over external-controller/secret (loopback only).
+mixed-port: 7890
+allow-lan: true
+mode: rule
+log-level: info
+ipv6: true
+unified-delay: true
+tcp-concurrent: true
+
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter: ["*.lan", "*.local"]
+  default-nameserver: [223.5.5.5, 119.29.29.29]
+  nameserver: ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
+  fallback: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+  respect-rules: true
+
+tun:
+  enable: true
+  device: tsurouter0
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: true
+  dns-hijack: ["any:53", "tcp://any:53"]
+
+proxies:
+  - name: 示例-VLESS
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: example.com
+    udp: true
+
+proxy-providers:
+  airport:
+    type: http
+    url: "https://example.com/your-subscription.yaml"
+    interval: 86400
+    path: ./providers/airport.yaml
+    health-check:
+      enable: true
+      url: "https://www.gstatic.com/generate_204"
+      interval: 300
+
+proxy-groups:
+  - name: 🚀 节点选择
+    type: select
+    proxies: [♻️ 自动选择, 示例-VLESS, DIRECT]
+    use: [airport]
+  - name: ♻️ 自动选择
+    type: url-test
+    use: [airport]
+    url: "https://www.gstatic.com/generate_204"
+    interval: 300
+    tolerance: 50
+
+rules:
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,🚀 节点选择

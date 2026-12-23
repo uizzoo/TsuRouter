@@ -1,0 +1,372 @@
+use crate::model::*;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// Loopback SOCKS5 endpoint that represents one tsubasa node inside Concord.
+/// This is the joint-routing adapter: Concord owns the single TUN entry and the
+/// rule engine; each tsubasa node runs as a yamabiko SOCKS5 process (TCP as
+/// streams, UDP via UDP ASSOCIATE) and appears as an ordinary outbound, so it
+/// can sit in any policy group next to VLESS/Trojan/SS nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsubasaEndpoint {
+    pub node_id: String,
+    pub name: String,
+    pub socks_port: u16,
+    pub control_port: u16,
+    pub metrics_port: u16,
+}
+
+pub fn tsubasa_endpoints(state: &AppState) -> Vec<TsubasaEndpoint> {
+    let base = state.settings.yamabiko_port_base;
+    state.tsubasa_nodes.iter().filter(|n| n.enabled).enumerate().map(|(i, n)| {
+        let off = (i as u16).saturating_mul(3);
+        TsubasaEndpoint { node_id: n.id.clone(), name: n.name.clone(),
+            socks_port: base + off, control_port: base + off + 1, metrics_port: base + off + 2 }
+    }).collect()
+}
+
+fn yaml_str(s: &str) -> String { serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()) }
+
+pub(crate) fn yaml_value(v: &Value, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    match v {
+        Value::Object(map) => {
+            if map.is_empty() { return "{}".into(); }
+            let mut out = String::new();
+            for (k, val) in map {
+                let nested = match val {
+                    Value::Object(m) => !m.is_empty(),
+                    Value::Array(a) => a.iter().any(|x| x.is_object() || x.is_array()),
+                    _ => false,
+                };
+                if nested {
+                    out.push_str(&format!("\n{pad}{}:{}", yaml_str(k), yaml_value(val, indent + 2)));
+                } else {
+                    out.push_str(&format!("\n{pad}{}: {}", yaml_str(k), yaml_value(val, indent + 2)));
+                }
+            }
+            out
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() { return "[]".into(); }
+            // Short scalar arrays stay on one line.
+            if arr.iter().all(|x| !x.is_object() && !x.is_array()) {
+                let items: Vec<String> = arr.iter().map(|x| yaml_value(x, 0)).collect();
+                return format!("[{}]", items.join(", "));
+            }
+            let mut out = String::new();
+            for item in arr {
+                match item {
+                    Value::Object(_) => {
+                        let body = yaml_value(item, indent + 2);
+                        // "- " replaces the first line's indent.
+                        let body = body.trim_start_matches('\n');
+                        let body = body.strip_prefix(&" ".repeat(indent + 2)).unwrap_or(body);
+                        out.push_str(&format!("\n{pad}- {body}"));
+                    }
+                    _ => out.push_str(&format!("\n{pad}- {}", yaml_value(item, indent + 2))),
+                }
+            }
+            out
+        }
+        Value::String(s) => yaml_str(s),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "null".into(),
+    }
+}
+
+/// Default rule set: LAN/private direct, optional CN direct, QUIC handling, MATCH.
+pub fn effective_rules(state: &AppState) -> Vec<String> {
+    let mut rules: Vec<String> = Vec::new();
+    rules.push("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".into());
+    rules.push("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".into());
+    rules.push("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".into());
+    rules.push("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".into());
+    rules.push("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".into());
+    rules.push("IP-CIDR6,::1/128,DIRECT,no-resolve".into());
+    rules.push("IP-CIDR6,fc00::/7,DIRECT,no-resolve".into());
+    rules.push("IP-CIDR6,fe80::/10,DIRECT,no-resolve".into());
+    rules.push("DOMAIN-SUFFIX,lan,DIRECT".into());
+    rules.push("DOMAIN-SUFFIX,local,DIRECT".into());
+    if state.settings.block_quic_udp443 {
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT".into());
+    }
+    rules.extend(state.rules.iter().cloned());
+    if state.settings.china_direct {
+        rules.push("GEOSITE,cn,DIRECT".into());
+        rules.push("GEOIP,CN,DIRECT".into());
+    }
+    let target = if state.groups.iter().any(|g| g.name == "PROXY") { "PROXY" }
+        else { state.groups.first().map(|g| g.name.as_str()).unwrap_or("DIRECT") };
+    rules.push(format!("MATCH,{target}"));
+    rules
+}
+
+/// Render a complete Concord (Clash) profile from TsuRouter state.
+pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
+    state.validate()?;
+    // An active mihomo/Concord YAML profile file is the base configuration;
+    // TsuRouter injects tsubasa outbounds into it (see profile.rs).
+    if let Some(id) = &state.active_profile_id {
+        if let Some(profile) = state.profiles.iter().find(|p| &p.id == id) {
+            return crate::profile::render_with_profile(state, profile);
+        }
+    }
+    let s = &state.settings;
+    let endpoints = tsubasa_endpoints(state);
+    let mut proxies: Vec<Value> = Vec::new();
+    for ep in &endpoints {
+        proxies.push(json!({
+            "name": ep.name, "type": "socks5", "server": "127.0.0.1", "port": ep.socks_port,
+            "udp": true, "udp-over-tcp": false,
+            // Loopback adapter must never be routed back into the TUN.
+            "interface-name": "lo"
+        }));
+    }
+    for n in state.proxy_nodes.iter().filter(|n| n.enabled) {
+        let mut cfg = n.config.clone();
+        cfg.insert("name".into(), json!(n.name));
+        if !cfg.contains_key("udp") { cfg.insert("udp".into(), json!(true)); }
+        proxies.push(Value::Object(cfg));
+    }
+    // Providers from concord subscriptions.
+    let mut providers = serde_json::Map::new();
+    for sub in state.subscriptions.iter().filter(|x| x.enabled && x.kind == "concord") {
+        providers.insert(sub.name.clone(), json!({
+            "type": "http", "url": sub.url, "interval": sub.interval_secs,
+            "path": format!("./providers/{}.yaml", sanitize(&sub.name)),
+            "health-check": {"enable": true, "url": "https://www.gstatic.com/generate_204", "interval": 300}
+        }));
+    }
+    // Groups: expand provider: members into `use:`, auto-fill empty AUTO.
+    let all_nodes: Vec<String> = endpoints.iter().map(|e| e.name.clone())
+        .chain(state.proxy_nodes.iter().filter(|n| n.enabled).map(|n| n.name.clone())).collect();
+    let mut groups: Vec<Value> = Vec::new();
+    for g in &state.groups {
+        let mut members: Vec<String> = Vec::new();
+        let mut use_providers: Vec<String> = Vec::new();
+        for m in &g.members {
+            if let Some(p) = m.strip_prefix("provider:") { use_providers.push(p.to_string()); }
+            else { members.push(m.clone()); }
+        }
+        if members.is_empty() && use_providers.is_empty() {
+            members = all_nodes.clone();
+            if members.is_empty() { members.push("DIRECT".into()); }
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".into(), json!(g.name));
+        obj.insert("type".into(), json!(g.kind));
+        obj.insert("proxies".into(), json!(members));
+        if !use_providers.is_empty() { obj.insert("use".into(), json!(use_providers)); }
+        if g.kind != "select" {
+            obj.insert("url".into(), json!(g.url));
+            obj.insert("interval".into(), json!(g.interval_secs));
+            obj.insert("tolerance".into(), json!(g.tolerance_ms));
+            obj.insert("lazy".into(), json!(true));
+        }
+        groups.push(Value::Object(obj));
+    }
+    let dns = &state.dns;
+    let mut dns_obj = serde_json::Map::new();
+    dns_obj.insert("enable".into(), json!(dns.enable));
+    dns_obj.insert("listen".into(), json!(dns.listen));
+    dns_obj.insert("ipv6".into(), json!(dns.ipv6));
+    dns_obj.insert("enhanced-mode".into(), json!(dns.enhanced_mode));
+    dns_obj.insert("fake-ip-range".into(), json!(dns.fake_ip_range));
+    dns_obj.insert("fake-ip-filter".into(), json!(dns.fake_ip_filter));
+    dns_obj.insert("default-nameserver".into(), json!(dns.default_nameserver));
+    dns_obj.insert("nameserver".into(), json!(dns.nameserver));
+    if !dns.fallback.is_empty() { dns_obj.insert("fallback".into(), json!(dns.fallback)); }
+    if !dns.nameserver_policy.is_empty() {
+        dns_obj.insert("nameserver-policy".into(), json!(dns.nameserver_policy));
+    }
+    dns_obj.insert("respect-rules".into(), json!(dns.respect_rules));
+    dns_obj.insert("prefer-h3".into(), json!(dns.prefer_h3));
+
+    let mut root = serde_json::Map::new();
+    root.insert("mixed-port".into(), json!(s.mixed_port));
+    root.insert("allow-lan".into(), json!(s.allow_lan));
+    root.insert("bind-address".into(), json!(s.bind_address));
+    root.insert("mode".into(), json!(s.mode));
+    root.insert("log-level".into(), json!(s.log_level));
+    root.insert("ipv6".into(), json!(s.ipv6));
+    root.insert("unified-delay".into(), json!(s.unified_delay));
+    root.insert("tcp-concurrent".into(), json!(s.tcp_concurrent));
+    root.insert("geodata-mode".into(), json!(s.geodata_mode));
+    root.insert("geo-auto-update".into(), json!(s.geo_auto_update));
+    root.insert("external-controller".into(), json!(s.concord_controller));
+    root.insert("secret".into(), json!(state.concord_secret));
+    root.insert("routing-mark".into(), json!(s.routing_mark));
+    root.insert("profile".into(), json!({
+        "store-selected": s.profile_store_selected, "store-fake-ip": s.profile_store_fake_ip }));
+    root.insert("dns".into(), Value::Object(dns_obj));
+    root.insert("tun".into(), json!({
+        "enable": s.tun_enable, "device": s.tun_device, "stack": s.tun_stack,
+        "mtu": s.tun_mtu, "auto-route": s.tun_auto_route,
+        "auto-detect-interface": s.tun_auto_detect_interface,
+        "strict-route": s.tun_strict_route, "dns-hijack": s.tun_dns_hijack,
+        "route-exclude-address": ["127.0.0.0/8", "::1/128"]
+    }));
+    root.insert("proxies".into(), json!(proxies));
+    if !providers.is_empty() { root.insert("proxy-providers".into(), Value::Object(providers)); }
+    root.insert("proxy-groups".into(), json!(groups));
+    root.insert("rules".into(), json!(effective_rules(state)));
+    Ok(format!("# Generated by TsuRouter — do not edit; edit in the panel.\n{}\n",
+        yaml_value(&Value::Object(root), 0).trim_start_matches('\n')))
+}
+
+pub fn sanitize(s: &str) -> String {
+    s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+/// Render one yamabiko SOCKS-mode config for a tsubasa node.
+/// SOCKS mode = no second TUN; Concord's TUN is the only transparent entry.
+pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String {
+    let a = &node.advanced;
+    if let Some(raw) = &a.raw_toml {
+        if !raw.trim().is_empty() {
+            // Advanced escape hatch (like TsuXray's full TOML editor): the panel
+            // still owns the listen/control/metrics lines appended at the end.
+            return format!("{raw}\n\n# --- managed by TsuRouter ---\nsocks-listen = \"127.0.0.1:{}\"\ncontrol = \"127.0.0.1:{}\"\nmetrics = \"127.0.0.1:{}\"\n",
+                ep.socks_port, ep.control_port, ep.metrics_port);
+        }
+    }
+    let transport = match node.transport.as_str() {
+        "auto" => "faketcp-auto", // UDP first, fake-TCP fallback (official spelling)
+        other => other,
+    };
+    let tun_addr = if node.ip.is_empty() { "10.9.0.2/24".to_string() }
+        else if node.ip.contains('/') { node.ip.clone() } else { format!("{}/24", node.ip) };
+    let mut out = String::new();
+    out.push_str("# Generated by TsuRouter (yamabiko SOCKS mode, no TUN)\n");
+    out.push_str(&format!("nodes = [{}]\n", yaml_str(&crate::tsubasa::tsubasa_uri(node))));
+    out.push_str(&format!("active = {}\n", yaml_str(&node.name)));
+    out.push_str(&format!("tun-addr = {}\n", yaml_str(&tun_addr)));
+    out.push_str(&format!("socks-listen = \"127.0.0.1:{}\"\n", ep.socks_port));
+    out.push_str(&format!("control = \"127.0.0.1:{}\"\n", ep.control_port));
+    out.push_str(&format!("metrics = \"127.0.0.1:{}\"\n", ep.metrics_port));
+    out.push_str(&format!("transport = {}\n", yaml_str(transport)));
+    if !node.look.is_empty() {
+        out.push_str(&format!("look = {}\nlook-name = {}\n", yaml_str(&node.look), yaml_str(&node.sni)));
+    }
+    if let Some(v) = a.mtu { out.push_str(&format!("mtu = {v}\n")); }
+    if let Some(v) = a.tun_mtu { out.push_str(&format!("tun-mtu = {v}\n")); }
+    if let Some(v) = &a.max_rate { out.push_str(&format!("max-rate = {}\n", yaml_str(v))); }
+    if let Some(v) = &a.conn_window { out.push_str(&format!("conn-window = {}\n", yaml_str(v))); }
+    if let Some(v) = &a.keepalive { out.push_str(&format!("keepalive = {}\n", yaml_str(v))); }
+    if let Some(v) = &a.hop { out.push_str(&format!("hop = {}\n", yaml_str(v))); }
+    if let Some(v) = &a.window { out.push_str(&format!("window = {}\n", yaml_str(v))); }
+    if let Some(v) = &a.policy { out.push_str(&format!("policy = {}\n", yaml_str(v))); }
+    out.push_str(&format!("calibrate = {}\npmtu = {}\nreorder = {}\n", a.calibrate, a.pmtu, a.reorder));
+    if let Some(v) = &a.reorder_hold { out.push_str(&format!("reorder-hold = {}\n", yaml_str(v))); }
+    if let Some(v) = a.paths { out.push_str(&format!("paths = {v}\n")); }
+    out.push_str(&format!("\n[fec]\nenabled = {}\n", a.fec_enabled));
+    if let Some(v) = a.fec_gen { out.push_str(&format!("gen = {v}\n")); }
+    if let Some(v) = a.fec_min { out.push_str(&format!("min = {v}\n")); }
+    if let Some(v) = a.fec_target { out.push_str(&format!("target = {v}\n")); }
+    out.push_str(&format!("harq = {}\n", a.fec_harq));
+    out.push_str(&format!("\n[cc]\nenabled = {}\n", a.cc_enabled));
+    // look replaces obfs; otherwise honour the node's obfs flag.
+    let obfs_on = node.obfs && node.look.is_empty();
+    out.push_str(&format!("\n[obfs]\nenabled = {}\nprefix = {}\n", obfs_on,
+        yaml_str(if node.obfs_prefix.is_empty() { "tls" } else { &node.obfs_prefix })));
+    // Concord decides routing/DNS; yamabiko must not second-guess it.
+    out.push_str("\n[route]\ndomestic = \"none\"\ndirect = []\nipv6 = \"tunnel\"\n");
+    out.push_str("\n[names]\nenabled = false\nauto = false\n");
+    out.push_str(&format!("\n[streams]\ntcp = {}\nudp = {}\n", a.streams_tcp, a.streams_udp));
+    out
+}
+
+/// nftables + sysctl plan for LAN-gateway mode. Returned as text the installer /
+/// panel can show and apply; TsuRouter never applies it silently.
+pub fn transparent_plan(state: &AppState) -> BTreeMap<String, String> {
+    let s = &state.settings;
+    let lan = s.lan_cidrs.join(", ");
+    let mut m = BTreeMap::new();
+    m.insert("sysctl".into(), "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\nnet.ipv4.conf.all.rp_filter=2\n".into());
+    m.insert("nftables".into(), format!(r#"table inet tsurouter {{
+  chain forward {{
+    type filter hook forward priority 0; policy accept;
+    ct state established,related accept
+    ip saddr {{ {lan} }} oifname "{dev}" accept
+    iifname "{dev}" ct state established,related accept
+  }}
+  chain prerouting {{
+    type nat hook prerouting priority dstnat; policy accept;
+    # DNS anti-leak: LAN DNS (any resolver) is hijacked by Concord TUN dns-hijack;
+    # this rule is a belt-and-braces redirect to the local DNS listener.
+    ip saddr {{ {lan} }} udp dport 53 redirect to :1053
+    ip saddr {{ {lan} }} tcp dport 53 redirect to :1053
+  }}
+}}
+"#, dev = s.tun_device));
+    m.insert("anti-loop".into(), format!(
+        "1) Single TUN: only Concord creates {dev}; yamabiko runs SOCKS-only.\n\
+         2) tsubasa outbounds in Concord bind interface-name=lo to 127.0.0.1.\n\
+         3) Concord routing-mark={mark} + strict-route keeps core egress off the TUN.\n\
+         4) yamabiko's own UDP/TCP to the tsubasa server must leave via the physical NIC:\n   \
+            add a host route / policy rule for each server IP via the LAN gateway if auto-detect picks the TUN.\n\
+         5) DNS: TUN dns-hijack any:53 + fake-ip + respect-rules; LAN :53 redirected locally.\n\
+         6) IPv6: TUN carries v6 when enabled; otherwise block v6 forwarding to avoid leaks.",
+        dev = s.tun_device, mark = s.routing_mark));
+    m.insert("pve-lxc".into(),
+        "# Proxmox VE, unprivileged LXC (/etc/pve/lxc/<CTID>.conf on the host):\n\
+         features: nesting=1\n\
+         lxc.cgroup2.devices.allow: c 10:200 rwm\n\
+         lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file\n\
+         # Then inside the CT: ip tuntap add dev test0 mode tun (must succeed)\n".into());
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn state_with_tsubasa() -> AppState {
+        let mut st = AppState::default();
+        st.concord_secret = "test-secret".into();
+        let n = crate::tsubasa::parse_tsubasa_uri(
+            "tsubasa://pw@main.example:15300?look=quic&sni=www.bing.com&paths=4#HK-Tsu").unwrap();
+        crate::tsubasa::import_tsubasa_nodes(&mut st, vec![n], "manual");
+        let v = crate::tsubasa::parse_proxy_uri(
+            "vless://11111111-2222-3333-4444-555555555555@s.example:443?security=tls&sni=s.example#JP-VLESS").unwrap();
+        st.proxy_nodes.push(v);
+        st.groups[1].members = vec!["HK-Tsu".into(), "JP-VLESS".into()];
+        st
+    }
+    #[test]
+    fn tsubasa_appears_in_unified_group() {
+        let yaml = render_concord_yaml(&state_with_tsubasa()).unwrap();
+        assert!(yaml.contains("\"HK-Tsu\""), "{yaml}");
+        assert!(yaml.contains("\"type\": \"socks5\"") || yaml.contains("socks5"));
+        assert!(yaml.contains("127.0.0.1"));
+        assert!(yaml.contains("\"AUTO\""));
+        assert!(yaml.contains("MATCH,PROXY"));
+        assert!(yaml.contains("dns-hijack"));
+        // Single TUN entry only.
+        assert_eq!(yaml.matches("\"tun\":").count(), 1);
+    }
+    #[test]
+    fn yamabiko_socks_mode_no_tun() {
+        let st = state_with_tsubasa();
+        let eps = tsubasa_endpoints(&st);
+        let toml = render_yamabiko_toml(&st.tsubasa_nodes[0], &eps[0]);
+        assert!(toml.contains("socks-listen = \"127.0.0.1:21000\""));
+        assert!(toml.contains("look = \"quic\""));
+        assert!(toml.contains("[fec]"));
+        assert!(toml.contains("domestic = \"none\""));
+        assert!(!toml.contains("gateway"));
+    }
+    #[test]
+    fn rules_private_direct_first() {
+        let rules = effective_rules(&state_with_tsubasa());
+        assert!(rules[0].contains("127.0.0.0/8"));
+        assert_eq!(rules.last().unwrap(), "MATCH,PROXY");
+    }
+    #[test]
+    fn duplicate_names_rejected() {
+        let mut st = state_with_tsubasa();
+        st.proxy_nodes[0].name = "HK-Tsu".into();
+        assert!(st.validate().is_err());
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "tsurouter"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Unified Debian LXC side-router manager for tsubasa/yamabiko and Concord"
+rust-version = "1.82"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+url = "2"
+base64 = "0.22"
+sha1 = "0.10"
+sha2 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

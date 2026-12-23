@@ -1,0 +1,8 @@
+/target
+/data
+*.bak-*
+state.json
+concord.yaml
+yamabiko/
+
+/dist/

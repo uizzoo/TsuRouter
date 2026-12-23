@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TsuRouter</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="login-form" class="card login-card">
+    <div class="logo">翼</div>
+    <h1>TsuRouter</h1>
+    <p id="login-hint">一体化旁路由管理面板</p>
+    <input id="login-password" type="password" autocomplete="current-password"
+      placeholder="管理员密码（首次使用请设置，至少 10 位）" required>
+    <button class="primary" type="submit" id="login-btn">登录</button>
+    <p id="login-error" class="error"></p>
+  </form>
+</div>
+
+<div id="app" class="layout hidden">
+  <aside>
+    <div class="brand"><span class="logo small">翼</span><div><b>TsuRouter</b><small>tsubasa × Concord</small></div></div>
+    <nav id="nav">
+      <button data-view="dashboard" class="active">概览</button>
+      <button data-view="nodes">节点</button>
+      <button data-view="groups">策略组</button>
+      <button data-view="subscriptions">订阅</button>
+      <button data-view="rules">规则与 DNS</button>
+      <button data-view="connections">连接</button>
+      <button data-view="logs">日志</button>
+      <button data-view="system">系统</button>
+    </nav>
+    <div class="side-foot">
+      <div id="core-status" class="muted">核心状态加载中…</div>
+      <div class="row">
+        <button id="core-start">启动</button>
+        <button id="core-reload">重载</button>
+        <button id="core-stop">停止</button>
+      </div>
+      <button id="logout">退出登录</button>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <h2 id="view-title">概览</h2>
+      <div class="speeds">
+        <span>↓ <b id="speed-down">0 B/s</b></span>
+        <span>↑ <b id="speed-up">0 B/s</b></span>
+        <span class="muted" id="conn-count"></span>
+      </div>
+    </header>
+
+    <section id="view-dashboard" class="view">
+      <div class="grid cards">
+        <div class="card"><h3>实时流量</h3><canvas id="chart" width="720" height="220"></canvas>
+          <p class="muted" id="traffic-total"></p></div>
+        <div class="card"><h3>核心</h3><div id="core-detail"></div></div>
+        <div class="card"><h3>tsubasa 链路</h3><div id="tsubasa-detail"></div></div>
+        <div class="card"><h3>快速导入</h3>
+          <textarea id="import-text" rows="5" placeholder="粘贴 tsubasa:// / vless:// / trojan:// / ss:// 链接（可多行、可 base64 订阅）"></textarea>
+          <button class="primary" id="import-btn">导入节点</button>
+          <p class="muted">tsubasa 节点会自动进入统一策略组，与普通节点自由切换。</p></div>
+      </div>
+    </section>
+
+    <section id="view-nodes" class="view hidden">
+      <div class="toolbar">
+        <button class="primary" id="add-tsubasa">+ tsubasa 节点</button>
+        <button id="add-proxy">+ 普通节点链接</button>
+        <button id="export-tsubasa">导出 tsubasa 链接</button>
+        <input id="node-filter" placeholder="筛选节点…">
+      </div>
+      <div class="card"><h3>tsubasa 节点</h3><div id="tsubasa-nodes"></div></div>
+      <div class="card"><h3>Concord 节点（VLESS / Trojan / SS …）</h3><div id="proxy-nodes"></div></div>
+    </section>
+
+    <section id="view-groups" class="view hidden">
+      <div class="toolbar"><button class="primary" id="add-group">+ 策略组</button></div>
+      <div id="groups"></div>
+    </section>
+
+    <section id="view-subscriptions" class="view hidden">
+      <div class="card"><h3>YAML 配置文件（mihomo / Concord）</h3>
+        <p class="muted">放一个完整的 YAML：里面的订阅（proxy-providers）、节点、策略组、
+        规则与 DNS 都会保留；激活后 TsuRouter 把 tsubasa 节点注入主策略组与 TSUBASA 组，
+        与文件里的节点一起切换。controller/secret 由面板接管为回环访问。</p>
+        <div class="row">
+          <input type="file" id="profile-file" accept=".yaml,.yml,.txt">
+          <button class="primary" id="upload-profile">上传并激活</button>
+        </div>
+        <div class="row">
+          <input id="profile-url" placeholder="或粘贴 YAML 订阅 URL（https://…）">
+          <button id="import-profile-url">从 URL 导入并激活</button>
+        </div>
+        <textarea id="profile-paste" rows="4" placeholder="或直接粘贴 YAML 内容…"></textarea>
+        <button id="paste-profile">粘贴导入并激活</button>
+        <div id="profiles" style="margin-top:1rem"></div>
+      </div>
+      <div class="toolbar"><button class="primary" id="add-sub">+ 订阅</button></div>
+      <div class="card"><div id="subscriptions"></div>
+      <p class="muted">concord 订阅走 proxy-provider；tsubasa 订阅拉取 tsubasa:// 列表并去重导入。</p></div>
+    </section>
+
+    <section id="view-rules" class="view hidden">
+      <div class="grid">
+        <div class="card"><h3>自定义规则（每行一条，Clash 语法）</h3>
+          <textarea id="rules-text" rows="12" placeholder="DOMAIN-SUFFIX,example.com,PROXY&#10;IP-CIDR,203.0.113.0/24,DIRECT"></textarea>
+          <button class="primary" id="save-rules">保存并重载</button>
+          <p class="muted">私有网段直连、CN 直连与 MATCH 由系统自动生成，见生成的 concord.yaml。</p></div>
+        <div class="card"><h3>DNS</h3>
+          <label>增强模式 <select id="dns-mode"><option>fake-ip</option><option>redir-host</option></select></label>
+          <label>国内 nameserver（每行一个）<textarea id="dns-ns" rows="3"></textarea></label>
+          <label>fallback（每行一个）<textarea id="dns-fallback" rows="3"></textarea></label>
+          <label class="check"><input type="checkbox" id="dns-respect"> respect-rules（按规则选 DNS 出口，防泄漏）</label>
+          <label class="check"><input type="checkbox" id="dns-ipv6"> IPv6 DNS</label>
+          <button class="primary" id="save-dns">保存 DNS</button></div>
+        <div class="card"><h3>透明代理</h3>
+          <label class="check"><input type="checkbox" id="set-tun"> 启用 TUN（单一入口）</label>
+          <label class="check"><input type="checkbox" id="set-gateway"> 局域网网关模式</label>
+          <label class="check"><input type="checkbox" id="set-cn"> 国内直连（GEOSITE/GEOIP CN）</label>
+          <label class="check"><input type="checkbox" id="set-quic"> 拒绝 UDP 443（逼 QUIC 回退 TCP）</label>
+          <label>模式 <select id="set-mode"><option>rule</option><option>global</option><option>direct</option></select></label>
+          <button class="primary" id="save-settings">保存设置</button>
+          <button id="show-plan">查看 nftables / PVE LXC 方案</button>
+          <pre id="plan" class="pre hidden"></pre></div>
+      </div>
+    </section>
+
+    <section id="view-connections" class="view hidden">
+      <div class="card"><div id="connections"></div></div>
+    </section>
+
+    <section id="view-logs" class="view hidden">
+      <div class="toolbar"><button id="refresh-logs">刷新日志</button></div>
+      <pre id="logs" class="pre tall"></pre>
+    </section>
+
+    <section id="view-system" class="view hidden">
+      <div class="grid">
+        <div class="card"><h3>诊断</h3><pre id="diagnostics" class="pre"></pre>
+          <button id="refresh-diag">重新检测</button></div>
+        <div class="card"><h3>备份与恢复</h3>
+          <button id="backup-btn">导出备份（含节点密码，妥善保管）</button>
+          <textarea id="restore-text" rows="6" placeholder="粘贴备份 JSON 后恢复"></textarea>
+          <button id="restore-btn">恢复备份</button></div>
+        <div class="card"><h3>账号</h3>
+          <input id="new-password" type="password" placeholder="新管理员密码（至少 10 位）">
+          <button id="change-password">修改管理员密码</button>
+          <input id="viewer-password" type="password" placeholder="只读账号密码（可选）">
+          <button id="set-viewer">设置只读密码</button></div>
+        <div class="card"><h3>生成的 Concord 配置</h3>
+          <button id="show-yaml">查看 concord.yaml</button>
+          <pre id="yaml" class="pre tall hidden"></pre></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
