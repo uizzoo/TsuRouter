@@ -65,6 +65,25 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, String> {
     if !n.via.is_empty() && n.transport == "tcp" {
         return Err("via 中继链承载数据报，不能与 transport=tcp 同时使用".into());
     }
+    // Some server scripts write obfs=quic for the QUIC look; official
+    // spelling is look=quic&sni=<site>. Accept and translate.
+    if n.obfs_prefix == "quic" || n.obfs_prefix == "tls-look" {
+        if n.look.is_empty() {
+            n.look = if n.obfs_prefix == "quic" { "quic".into() } else { "tls".into() };
+        }
+        n.obfs_prefix = String::new();
+        if n.sni.is_empty() { n.sni = "www.bing.com".into(); }
+    }
+    // hop=<port>-<port> is a port-hopping range some scripts emit;
+    // yamabiko's hop is a duration ("10m"), so keep the range aside.
+    if let Some(hop) = n.advanced.hop.clone() {
+        let is_range = hop.split_once('-').is_some_and(|(a, b)|
+            a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok());
+        if is_range {
+            n.advanced.extra.insert("hop-ports".into(), hop);
+            n.advanced.hop = None;
+        }
+    }
     match n.obfs_prefix.as_str() {
         "" | "none" | "tls" => {}
         other => return Err(format!("不支持的 obfs: {other}")),
@@ -333,6 +352,17 @@ mod tests {
         assert!(n.obfs); assert_eq!(n.ip, "10.9.0.2/24");
         let n2 = parse_tsubasa_uri(&tsubasa_uri(&n)).unwrap();
         assert_eq!(n.dedupe_key(), n2.dedupe_key());
+    }
+    #[test]
+    fn obfs_quic_and_hop_range_compat() {
+        let n = parse_tsubasa_uri(
+            "tsubasa://pw@203.0.113.8:15300?obfs=quic&hop=15000-15999#HK").unwrap();
+        assert_eq!(n.look, "quic");
+        assert_eq!(n.sni, "www.bing.com");
+        assert!(!n.obfs);
+        assert_eq!(n.advanced.hop, None);
+        assert_eq!(n.advanced.extra.get("hop-ports").map(|s| s.as_str()),
+            Some("15000-15999"));
     }
     #[test]
     fn tsuxray_extensions() {
