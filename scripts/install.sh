@@ -60,8 +60,9 @@ ip -brief addr 2>/dev/null | head -n 5 || true
 
 echo "== 安装依赖 =="
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq curl ca-certificates nftables iproute2 python3 tar unzip >/dev/null
+echo "更新软件源（网络慢时可能需要几分钟）…"
+apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+apt-get install -y curl ca-certificates nftables iproute2 python3 tar unzip
 
 id tsurouter >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin tsurouter
 install -d -o tsurouter -g tsurouter -m 0700 "$DATA_DIR" "$PREFIX/bin"
@@ -71,7 +72,7 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 
 if [ -n "$BINARY" ]; then
   install -m 0755 "$BINARY" "$PREFIX/tsurouter"
-elif [ "$FROM_SOURCE" -eq 1 ] || [ -f "$REPO_DIR/Cargo.toml" ]; then
+elif [ "$FROM_SOURCE" -eq 1 ]; then
   if ! command -v cargo >/dev/null; then
     echo "安装 Rust 工具链 (rustup, minimal)…"
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -80,7 +81,15 @@ elif [ "$FROM_SOURCE" -eq 1 ] || [ -f "$REPO_DIR/Cargo.toml" ]; then
   (cd "$REPO_DIR" && cargo build --release)
   install -m 0755 "$REPO_DIR/target/release/tsurouter" "$PREFIX/tsurouter"
 else
-  echo "找不到 tsurouter 二进制：请用 --binary PATH 或在源码目录运行 --from-source" >&2; exit 1
+  # Default: prebuilt release binary, no Rust toolchain needed.
+  ASSET="tsurouter-${ARCH}-unknown-linux-gnu"
+  BASE="https://github.com/uizzoo/TsuRouter/releases/latest/download"
+  echo "下载预编译二进制 $ASSET …"
+  curl -fL --retry 3 -o "$PREFIX/tsurouter" "$BASE/$ASSET"
+  if curl -fsL -o /tmp/tsurouter-SHA256SUMS "$BASE/SHA256SUMS"; then
+    (cd "$PREFIX" && grep " $ASSET\$" /tmp/tsurouter-SHA256SUMS | sed "s| $ASSET\$| tsurouter|" | sha256sum -c -)
+  fi
+  chmod 0755 "$PREFIX/tsurouter"
 fi
 
 # Download a GitHub release asset matching a python regex, verify SHA256SUMS.
