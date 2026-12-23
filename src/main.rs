@@ -147,9 +147,12 @@ fn menu(store: &Store) -> Result<(), String> {
     loop {
         let state = store.snapshot();
         println!("\n=== TsuRouter 菜单 ===");
+        let ctrl_show = if state.active_profile_id.is_some() {
+            tsurouter::profile::profile_controller(&state)
+                .map(|(c, _)| c).unwrap_or_else(|| "YAML 未设置".into())
+        } else { state.settings.concord_controller.clone() };
         println!("面板: {} | controller: {} (zashboard 用, secret 见下)",
-            if state.settings.panel_enabled { "开" } else { "关(裸核)" },
-            state.settings.concord_controller);
+            if state.settings.panel_enabled { "开" } else { "关(裸核)" }, ctrl_show);
         println!("tsubasa 节点 {} 个, YAML 配置 {} 个{}", state.tsubasa_nodes.len(),
             state.profiles.len(),
             if state.active_profile_id.is_some() { " (已激活)" } else { "" });
@@ -209,9 +212,17 @@ fn menu(store: &Store) -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(
                     &tsurouter::cores::diagnostics(&state)).unwrap());
                 // Live checks against the running cores (separate process).
-                let ctrl = state.settings.controller_dial_addr();
+                let (ctrl, secret) = if state.active_profile_id.is_some() {
+                    match tsurouter::profile::profile_controller(&state) {
+                        Some((bind, sec)) => (tsurouter::profile::controller_dial_addr(&bind),
+                            if sec.is_empty() { None } else { Some(sec) }),
+                        None => (String::new(), None),
+                    }
+                } else {
+                    (state.settings.controller_dial_addr(), Some(state.concord_secret.clone()))
+                };
                 match tsurouter::cores::http_get_json(&ctrl, "/version",
-                        Some(&state.concord_secret)) {
+                        secret.as_deref()) {
                     Ok(v) => println!("Concord controller ({ctrl}): 可达, version={}",
                         v.get("version").and_then(|x| x.as_str()).unwrap_or("?")),
                     Err(e) => println!("Concord controller ({ctrl}): 不可达 ({e})"),
@@ -229,10 +240,23 @@ fn menu(store: &Store) -> Result<(), String> {
                 }
             }
             "5" => {
-                let bind = &state.settings.concord_controller;
-                let port = bind.rsplit(':').next().unwrap_or("19090");
+                // With a YAML profile active, zashboard uses the YAML's own
+                // external-controller/secret exactly as written.
+                let (bind, secret) = if state.active_profile_id.is_some() {
+                    match tsurouter::profile::profile_controller(&state) {
+                        Some(v) => v,
+                        None => {
+                            println!("当前 YAML 没有 external-controller, zashboard 无法连接;");
+                            println!("需要在 YAML 里自行添加 external-controller 和 secret。");
+                            continue;
+                        }
+                    }
+                } else {
+                    (state.settings.concord_controller.clone(), state.concord_secret.clone())
+                };
+                let port = bind.rsplit(':').next().unwrap_or("9090");
                 println!("zashboard 后端地址: http://<LXC-IP>:{port}  (controller 监听 {bind})");
-                println!("secret: {}", state.concord_secret);
+                println!("secret: {secret}");
                 println!("注意: secret 不要截图外发; 能拿到它的人可通过 controller 控制节点切换。");
             }
             "6" => {
@@ -244,7 +268,7 @@ fn menu(store: &Store) -> Result<(), String> {
             "7" => {
                 let yaml = tsurouter::concord::render_concord_yaml(&state)?;
                 println!("渲染 OK, {} bytes, controller={}, socks5 出口 {} 个",
-                    yaml.len(), state.settings.concord_controller,
+                    yaml.len(), ctrl_show,
                     yaml.matches("\"type\": \"socks5\"").count());
             }
             "0" | "" => break,

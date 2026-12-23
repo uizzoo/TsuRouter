@@ -74,13 +74,10 @@ pub fn profile_summary(content: &str) -> Result<Value, String> {
     if proxies.is_empty() && providers.is_empty() {
         warnings.push("没有 proxies 也没有 proxy-providers，节点只能来自订阅 provider 或手动节点");
     }
-    if groups.is_empty() { warnings.push("没有 proxy-groups，将自动生成 PROXY/AUTO/TSUBASA"); }
-    if rules == 0 { warnings.push("没有 rules，将自动生成 MATCH 规则"); }
-    if map.contains_key("external-controller") {
-        warnings.push("external-controller 将被 TsuRouter 接管（局域网开放供 zashboard 使用，secret 由 TsuRouter 管理）");
-    }
-    if map.get("tun").and_then(|t| t.get("enable")).and_then(|v| v.as_bool()) == Some(true) {
-        warnings.push("文件自带 TUN：将保留并补 dns-hijack；请确认与 LXC 网关设置一致");
+    if groups.is_empty() { warnings.push("没有 proxy-groups，将自动生成 PROXY/AUTO 放 tsubasa 节点"); }
+    if rules == 0 { warnings.push("没有 rules：原样保留，Concord 按其默认行为处理"); }
+    if !map.contains_key("external-controller") {
+        warnings.push("没有 external-controller：原样保留，zashboard 将无法连接（需要时请在 YAML 里自行添加）");
     }
     // tsubasa:// entries inside a Clash YAML are not understood by Concord;
     // point the user at the importer instead of silently dropping them.
@@ -104,18 +101,76 @@ const MAIN_GROUP_CANDIDATES: &[&str] = &[
     "GLOBAL", "🔰 选择节点", "Select", "select",
 ];
 
+/// Effective Concord controller for the active profile: the YAML's own
+/// external-controller/secret, untouched. None when no profile is active
+/// (generated config uses panel settings) or the YAML sets no controller.
+pub fn profile_controller(state: &AppState) -> Option<(String, String)> {
+    let id = state.active_profile_id.as_ref()?;
+    let profile = state.profiles.iter().find(|p| &p.id == id)?;
+    // Cached: only rescan when the profile actually changes (id, size or
+    // update time), not on every panel metrics tick.
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(String, usize, Option<u64>, Option<(String, String)>)>> =
+        Mutex::new(None);
+    let key = (profile.id.clone(), profile.content.len(), profile.last_updated_unix);
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((cid, len, upd, val)) = &*cache {
+            if *cid == key.0 && *len == key.1 && *upd == key.2 {
+                return val.clone();
+            }
+        }
+    }
+    let result = scan_controller(profile);
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((key.0, key.1, key.2, result.clone()));
+    }
+    result
+}
+
+fn scan_controller(profile: &ProfileFile) -> Option<(String, String)> {
+    // Line scan of top-level keys only.
+    let mut ctrl = None;
+    let mut secret = String::new();
+    for line in profile.content.lines() {
+        if line.starts_with(|c: char| c.is_whitespace()) { continue; }
+        if let Some(v) = line.strip_prefix("external-controller:") {
+            ctrl = Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+        } else if let Some(v) = line.strip_prefix("secret:") {
+            secret = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+        }
+    }
+    Some((ctrl?, secret))
+}
+
+/// Address to dial for a controller bind value from a YAML profile
+/// ("0.0.0.0:9090", ":9090", "127.0.0.1:9090", "[::]:9090").
+pub fn controller_dial_addr(bind: &str) -> String {
+    let bind = bind.trim();
+    if let Some(port) = bind.strip_prefix(':') {
+        return format!("127.0.0.1:{port}");
+    }
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        if addr.ip().is_unspecified() {
+            let ip: std::net::IpAddr = if addr.is_ipv6() {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            } else { std::net::Ipv4Addr::LOCALHOST.into() };
+            return std::net::SocketAddr::new(ip, addr.port()).to_string();
+        }
+    }
+    bind.to_string()
+}
+
 /// Merge the active YAML profile with the tsubasa socks5 outbounds.
-/// Minimal intrusion for compatibility: profile content wins for
-/// rules/DNS/TUN/groups/providers; TsuRouter only adds one socks5 proxy
-/// per tsubasa node (named after the node), puts those names in the
-/// injection group(s), and takes over the controller (LAN-facing for
-/// zashboard, secret managed here).
+/// Zero intrusion beyond the injection itself: every Concord setting in
+/// the YAML (external-controller/zashboard port, secret, DNS, TUN, rules,
+/// providers, routing-mark, ...) is preserved exactly as written.
+/// TsuRouter only adds one socks5 proxy per tsubasa node (named after
+/// the node) and puts those names in the injection group(s).
 pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<String, String> {
     let mut root = parse_profile_yaml(&profile.content)?;
-    let s = &state.settings;
     let endpoints = tsubasa_endpoints(state);
 
-    // --- proxies: profile first, then tsubasa socks adapters, then manual ---
+    // --- proxies: profile's own, plus one socks5 per tsubasa node ---
     let mut proxies: Vec<Value> = arr(&root, "proxies").into_iter().cloned().collect();
     let mut taken: std::collections::HashSet<String> = proxies.iter()
         .filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
@@ -131,17 +186,9 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
             "udp": true, "udp-over-tcp": false, "interface-name": "lo"
         }));
     }
-    for n in state.proxy_nodes.iter().filter(|n| n.enabled) {
-        if taken.contains(&n.name) { continue; }
-        taken.insert(n.name.clone());
-        let mut cfg = n.config.clone();
-        cfg.insert("name".into(), json!(n.name));
-        if !cfg.contains_key("udp") { cfg.insert("udp".into(), json!(true)); }
-        proxies.push(Value::Object(cfg));
-    }
     root.insert("proxies".into(), Value::Array(proxies));
 
-    // --- groups: profile groups untouched except TSUBASA membership ---
+    // --- groups: profile groups untouched except tsubasa membership ---
     let mut groups: Vec<Value> = arr(&root, "proxy-groups").into_iter().cloned().collect();
     let group_names: Vec<String> = groups.iter()
         .filter_map(|g| g.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
@@ -182,110 +229,6 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
     }
     root.insert("proxy-groups".into(), Value::Array(groups));
 
-    // --- providers: mihomo infers a missing vehicle type from url/path/
-    // payload; Concord requires it explicitly ("unsupported vehicle type: ").
-    for key in ["rule-providers", "proxy-providers"] {
-        if let Some(providers) = root.get_mut(key).and_then(|v| v.as_object_mut()) {
-            for (_, provider) in providers.iter_mut() {
-                let Some(obj) = provider.as_object_mut() else { continue };
-                let missing = obj.get("type")
-                    .and_then(|t| t.as_str()).map(|t| t.is_empty()).unwrap_or(true);
-                if missing {
-                    let inferred = if obj.contains_key("url") { Some("http") }
-                        else if obj.contains_key("payload") { Some("inline") }
-                        else if obj.contains_key("path") { Some("file") }
-                        else { None };
-                    if let Some(t) = inferred {
-                        obj.insert("type".into(), json!(t));
-                    }
-                }
-            }
-        }
-    }
-
-    // --- rules: preserve the file's rules verbatim ---
-    let mut rules: Vec<Value> = arr(&root, "rules").into_iter().cloned().collect();
-    if rules.is_empty() {
-        rules.push(json!("GEOIP,CN,DIRECT"));
-        rules.push(json!("MATCH,PROXY"));
-    } else if !rules.iter().any(|r| r.as_str().map(|s| s.starts_with("MATCH")).unwrap_or(false)) {
-        let target = MAIN_GROUP_CANDIDATES.iter()
-            .find(|c| group_names.iter().any(|g| g == *c)).copied().unwrap_or("DIRECT");
-        rules.push(json!(format!("MATCH,{target}")));
-    }
-    root.insert("rules".into(), Value::Array(rules));
-
-    // --- ownership overrides: controller, secret, routing mark ---
-    root.insert("external-controller".into(), json!(s.concord_controller));
-    root.insert("secret".into(), json!(state.concord_secret));
-    // Concord refuses a routing-mark that is neither 0 nor the
-    // auto-redirect output mark when TUN route address sets are used
-    // (every core connection then carries the output mark). Align it.
-    let tun = root.get("tun");
-    let auto_redirect = tun.and_then(|t| t.get("auto-redirect"))
-        .and_then(|v| v.as_bool()).unwrap_or(false);
-    let has_addr_sets = tun.map(|t| t.get("route-address-set").is_some()
-        || t.get("route-exclude-address-set").is_some()).unwrap_or(false);
-    if auto_redirect && has_addr_sets {
-        let output_mark = tun.and_then(|t| t.get("auto-redirect-output-mark"))
-            .cloned().unwrap_or_else(|| json!(0x2024));
-        root.insert("routing-mark".into(), output_mark);
-    } else {
-        root.entry("routing-mark".to_string())
-            .or_insert_with(|| json!(s.routing_mark));
-    }
-    root.entry("mixed-port".to_string()).or_insert_with(|| json!(s.mixed_port));
-    root.entry("allow-lan".to_string()).or_insert_with(|| json!(s.allow_lan));
-    root.entry("mode".to_string()).or_insert_with(|| json!(s.mode));
-    root.entry("log-level".to_string()).or_insert_with(|| json!(s.log_level));
-    root.entry("ipv6".to_string()).or_insert_with(|| json!(s.ipv6));
-    if !root.contains_key("profile") {
-        root.insert("profile".into(), json!({
-            "store-selected": s.profile_store_selected,
-            "store-fake-ip": s.profile_store_fake_ip }));
-    }
-    // DNS: keep the file's; fill from panel settings only when absent.
-    if !root.contains_key("dns") && state.dns.enable {
-        root.insert("dns".into(), json!({
-            "enable": true, "listen": state.dns.listen, "ipv6": state.dns.ipv6,
-            "enhanced-mode": state.dns.enhanced_mode,
-            "fake-ip-range": state.dns.fake_ip_range,
-            "fake-ip-filter": state.dns.fake_ip_filter,
-            "default-nameserver": state.dns.default_nameserver,
-            "proxy-server-nameserver": state.dns.default_nameserver,
-            "nameserver": state.dns.nameserver, "fallback": state.dns.fallback,
-            "respect-rules": state.dns.respect_rules,
-        }));
-    }
-    // Concord refuses respect-rules without proxy-server-nameserver:
-    // fill it from the profile's own default-nameserver when missing.
-    if let Some(dns) = root.get_mut("dns").and_then(|d| d.as_object_mut()) {
-        let respect = dns.get("respect-rules").and_then(|v| v.as_bool()).unwrap_or(false);
-        let missing = dns.get("proxy-server-nameserver")
-            .map(|v| v.as_array().map(|a| a.is_empty()).unwrap_or(true))
-            .unwrap_or(true);
-        if respect && missing {
-            let fill = dns.get("default-nameserver").cloned()
-                .unwrap_or_else(|| json!(state.dns.default_nameserver));
-            dns.insert("proxy-server-nameserver".into(), fill);
-        }
-    }
-    // TUN: the file's own tun block is left exactly as written; only a
-    // profile without one gets the single-entry default.
-    if s.tun_enable && !root.contains_key("tun") {
-        match root.get_mut("tun").and_then(|t| t.as_object_mut()) {
-            Some(_) => {}
-            None => {
-                root.insert("tun".into(), json!({
-                    "enable": true, "device": s.tun_device, "stack": s.tun_stack,
-                    "mtu": s.tun_mtu, "auto-route": s.tun_auto_route,
-                    "auto-detect-interface": s.tun_auto_detect_interface,
-                    "strict-route": s.tun_strict_route, "dns-hijack": s.tun_dns_hijack,
-                    "route-exclude-address": ["127.0.0.0/8", "::1/128"]
-                }));
-            }
-        }
-    }
     Ok(format!("# Generated by TsuRouter from profile {:?} — do not edit; edit the profile in the panel.\n{}\n",
         profile.name, yaml_value(&Value::Object(root), 0).trim_start_matches('\n')))
 }
@@ -296,6 +239,9 @@ mod tests {
     const SAMPLE: &str = r#"
 mixed-port: 7890
 mode: rule
+external-controller: 0.0.0.0:9090
+secret: user-secret
+routing-mark: 8230
 domain_text: &domain_text {type: http, behavior: domain, format: text, interval: 86400}
 dns:
   enable: true
@@ -361,9 +307,12 @@ rules:
         assert!(yaml.contains("\"behavior\": \"domain\""), "{yaml}");
         assert!(!yaml.contains("<<"), "{yaml}");
         assert!(yaml.contains("MATCH,🚀 节点选择"));
-        // Controller taken over: LAN-facing for zashboard, TsuRouter secret
-        assert!(yaml.contains("0.0.0.0:19090"));
-        assert!(yaml.contains("sekret"));
+        // Concord settings untouched: user's controller port/secret/mark win
+        assert!(yaml.contains("0.0.0.0:9090"), "{yaml}");
+        assert!(yaml.contains("user-secret"), "{yaml}");
+        assert!(yaml.contains("8230"), "{yaml}");
+        assert!(!yaml.contains("19090"), "{yaml}");
+        assert!(!yaml.contains("sekret"), "{yaml}");
         // Rendered output is itself valid YAML
         let reparsed = parse_profile_yaml(&yaml).unwrap();
         assert!(reparsed.contains_key("proxy-groups"));

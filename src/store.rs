@@ -18,12 +18,6 @@ impl Store {
         if state.concord_secret.is_empty() {
             state.concord_secret = crate::auth::random_token();
         }
-        // Migration: <=0.1.2 defaulted the Concord controller to loopback.
-        // The controller is now LAN-facing (secret-protected) for zashboard.
-        // Only the exact old default is migrated; a custom address is kept.
-        if state.settings.concord_controller == "127.0.0.1:19090" {
-            state.settings.concord_controller = "0.0.0.0:19090".into();
-        }
         let store = Self { dir: dir.to_path_buf(), state: Arc::new(RwLock::new(state)) };
         store.save()?;
         Ok(store)

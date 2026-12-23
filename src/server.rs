@@ -37,8 +37,8 @@ impl App {
     }
     fn metrics(&self) -> Value {
         let state = self.store.snapshot();
-        let ctrl = state.settings.controller_dial_addr();
-        let conns = http_get_json(&ctrl, "/connections", Some(&state.concord_secret))
+        let (ctrl, secret) = effective_controller(&state);
+        let conns = http_get_json(&ctrl, "/connections", secret.as_deref())
             .unwrap_or(Value::Null);
         let up_total = conns.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
         let down_total = conns.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -329,6 +329,22 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
     }
 }
 
+/// Controller to dial + secret: the active YAML profile's own
+/// external-controller/secret when a profile is active (never rewritten),
+/// else the panel settings used by the generated config.
+fn effective_controller(state: &AppState) -> (String, Option<String>) {
+    if state.active_profile_id.is_some() {
+        return match crate::profile::profile_controller(state) {
+            Some((bind, secret)) => (
+                crate::profile::controller_dial_addr(&bind),
+                if secret.is_empty() { None } else { Some(secret) },
+            ),
+            None => (String::new(), None),
+        };
+    }
+    (state.settings.controller_dial_addr(), Some(state.concord_secret.clone()))
+}
+
 type ApiResult = Result<Value, (u16, String)>;
 fn bad(msg: impl Into<String>) -> (u16, String) { (400, msg.into()) }
 fn not_found(msg: impl Into<String>) -> (u16, String) { (404, msg.into()) }
@@ -337,8 +353,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
     let seg: Vec<&str> = req.path.trim_start_matches("/api/v1/").split('/').collect();
     let method = req.method.as_str();
     let body = if method == "GET" { json!({}) } else { req.json().map_err(bad)? };
-    let ctrl = state.settings.controller_dial_addr();
-    let secret = state.concord_secret.clone();
+    let (ctrl, secret_opt) = effective_controller(state);
 
     match (method, seg.as_slice()) {
         ("GET", ["state"]) => {
@@ -390,19 +405,19 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
         ("GET", ["system", "transparent-plan"]) =>
             Ok(json!(crate::concord::transparent_plan(state))),
         ("GET", ["connections"]) =>
-            http_get_json(&ctrl, "/connections", Some(&secret)).map_err(|e| (502, e)),
+            http_get_json(&ctrl, "/connections", secret_opt.as_deref()).map_err(|e| (502, e)),
         ("DELETE", ["connections", id]) => {
-            http_request(&ctrl, "DELETE", &format!("/connections/{id}"), Some(&secret), None)
+            http_request(&ctrl, "DELETE", &format!("/connections/{id}"), secret_opt.as_deref(), None)
                 .map(|_| json!({"ok": true})).map_err(|e| (502, e))
         }
         ("GET", ["proxies"]) =>
-            http_get_json(&ctrl, "/proxies", Some(&secret)).map_err(|e| (502, e)),
+            http_get_json(&ctrl, "/proxies", secret_opt.as_deref()).map_err(|e| (502, e)),
         ("GET", ["nodes", name, "delay"]) => {
             let url = req.query_get("url")
                 .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
             let path = format!("/proxies/{}/delay?timeout=5000&url={}",
                 urlencoding(name), urlencoding(&url));
-            http_get_json(&ctrl, &path, Some(&secret)).map_err(|e| (502, e))
+            http_get_json(&ctrl, &path, secret_opt.as_deref()).map_err(|e| (502, e))
         }
         // ---- tsubasa nodes ----
         ("POST", ["tsubasa", "import"]) => {
@@ -539,7 +554,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 // Concord provider refresh via its controller, then reload.
                 let _ = http_request(&ctrl, "PUT",
                     &format!("/providers/proxies/{}", urlencoding(&sub.name)),
-                    Some(&secret), None);
+                    secret_opt.as_deref(), None);
                 let _ = app.reload_cores();
                 Ok(json!({"ok": true, "provider": sub.name}))
             }
@@ -683,7 +698,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             }).map_err(bad)?;
             let payload = json!({"name": member}).to_string();
             http_request(&ctrl, "PUT", &format!("/proxies/{}", urlencoding(name)),
-                Some(&secret), Some(&payload)).map_err(|e| (502, e))?;
+                secret_opt.as_deref(), Some(&payload)).map_err(|e| (502, e))?;
             Ok(json!({"ok": true, "group": name, "member": member}))
         }
         ("PUT", ["rules"]) => {

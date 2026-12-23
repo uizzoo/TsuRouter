@@ -253,9 +253,14 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
     // Per-node look/obfs/transport are rendered as globals below, which is
     // exact because each process serves exactly one tsubasa node.
     out.push_str(&format!("password = {}\n", yaml_str(&node.password)));
+    // exits labels cannot contain '=' or whitespace (same sanitization as
+    // byJoey/tsubasactl); the Concord-side socks name keeps the full name.
+    let label: String = node.name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let label = if label.is_empty() { "node".to_string() } else { label };
     out.push_str(&format!("exits = [{}]\n",
-        yaml_str(&format!("{}={}", node.name, node.server))));
-    out.push_str(&format!("active = {}\n", yaml_str(&node.name)));
+        yaml_str(&format!("{}={}", label, node.server))));
+    out.push_str(&format!("active = {}\n", yaml_str(&label)));
     out.push_str(&format!("tun-addr = {}\n", yaml_str(&tun_addr)));
     out.push_str(&format!("socks-listen = \"127.0.0.1:{}\"\n", ep.socks_port));
     out.push_str(&format!("control = \"127.0.0.1:{}\"\n", ep.control_port));
@@ -269,12 +274,15 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
     if let Some(v) = &a.max_rate { out.push_str(&format!("max-rate = {}\n", yaml_str(v))); }
     if let Some(v) = &a.conn_window { out.push_str(&format!("conn-window = {}\n", yaml_str(v))); }
     if let Some(v) = &a.keepalive { out.push_str(&format!("keepalive = {}\n", yaml_str(v))); }
-    if let Some(v) = &a.hop { out.push_str(&format!("hop = {}\n", yaml_str(v))); }
+    // paths/hop are UDP-only; yamabiko rejects them in TCP transport mode
+    // (byJoey/tsubasactl omits them there too).
+    let udp_mode = transport == "udp" || transport == "faketcp-auto";
+    if udp_mode { if let Some(v) = &a.hop { out.push_str(&format!("hop = {}\n", yaml_str(v))); } }
     if let Some(v) = &a.window { out.push_str(&format!("window = {}\n", yaml_str(v))); }
     if let Some(v) = &a.policy { out.push_str(&format!("policy = {}\n", yaml_str(v))); }
     out.push_str(&format!("calibrate = {}\npmtu = {}\nreorder = {}\n", a.calibrate, a.pmtu, a.reorder));
     if let Some(v) = &a.reorder_hold { out.push_str(&format!("reorder-hold = {}\n", yaml_str(v))); }
-    if let Some(v) = a.paths { out.push_str(&format!("paths = {v}\n")); }
+    if udp_mode { if let Some(v) = a.paths { out.push_str(&format!("paths = {v}\n")); } }
     out.push_str(&format!("\n[fec]\nenabled = {}\n", a.fec_enabled));
     if let Some(v) = a.fec_gen { out.push_str(&format!("gen = {v}\n")); }
     if let Some(v) = a.fec_min { out.push_str(&format!("min = {v}\n")); }
