@@ -236,9 +236,18 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
                 ep.socks_port, ep.control_port, ep.metrics_port);
         }
     }
-    let transport = match node.transport.as_str() {
-        "auto" => "faketcp-auto", // UDP first, fake-TCP fallback (official spelling)
-        other => other,
+    // yamabiko: several paths (or hop) need the UDP transport, not "auto"
+    // ("relay config: several paths need the UDP transport, not \"auto\""
+    // and the process exits, so the SOCKS port never opens -> delay 503).
+    // Multi-path is the point of tsubasa, so it wins over auto fallback.
+    let multi_path = a.paths.map(|p| p > 1).unwrap_or(false) || a.hop.is_some();
+    let transport = if multi_path && node.transport != "udp" {
+        "udp"
+    } else {
+        match node.transport.as_str() {
+            "auto" => "faketcp-auto", // UDP first, fake-TCP fallback
+            other => other,
+        }
     };
     // route.ipv6 = "tunnel" requires an IPv6 inner address after the IPv4
     // one, otherwise yamabiko refuses the config.
@@ -382,6 +391,10 @@ mod tests {
         assert!(toml.contains("[fec]"));
         assert!(toml.contains("domestic = \"none\""));
         assert!(!toml.contains("gateway"));
+        // Default paths=4 with transport=auto must render UDP, not auto:
+        // yamabiko refuses several paths on the auto transport.
+        assert!(toml.contains("transport = \"udp\""), "{toml}");
+        assert!(!toml.contains("faketcp-auto"), "{toml}");
     }
     #[test]
     fn rules_private_direct_first() {

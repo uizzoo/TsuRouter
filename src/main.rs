@@ -141,6 +141,20 @@ fn main() {
     }
 }
 
+/// Menu often runs as root; files it creates under the data dir must stay
+/// readable by the service user (owner of the data dir).
+fn chown_to_data_owner(data_dir: &std::path::Path, target: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = std::fs::metadata(data_dir) {
+            let _ = std::process::Command::new("chown")
+                .arg("-R").arg(format!("{}:{}", md.uid(), md.gid()))
+                .arg(target).status();
+        }
+    }
+}
+
 fn menu(store: &Store) -> Result<(), String> {
     use std::io::{BufRead, Write};
     let stdin = std::io::stdin();
@@ -163,6 +177,8 @@ fn menu(store: &Store) -> Result<(), String> {
         println!("5) 显示 zashboard 连接信息 (controller + secret)");
         println!("6) 开关 Web 面板 (当前: {})", if state.settings.panel_enabled { "开" } else { "关" });
         println!("7) 渲染检查 Concord 配置 (不写正式配置)");
+        println!("8) 下载/更新 zashboard 面板 (Concord 裸核 /ui)");
+        println!("9) 生成自签证书 (Concord 入站节点用)");
         println!("0) 退出");
         print!("选择: "); std::io::stdout().flush().ok();
         let mut line = String::new();
@@ -270,6 +286,76 @@ fn menu(store: &Store) -> Result<(), String> {
                 println!("渲染 OK, {} bytes, controller={}, socks5 出口 {} 个",
                     yaml.len(), ctrl_show,
                     yaml.matches("\"type\": \"socks5\"").count());
+            }
+            "8" => {
+                // Concord serves external-ui from its home dir but does not
+                // download it (external-ui-url unsupported): fetch zashboard
+                // here into <data>/concord-home/ui.
+                let ui_dir = store.dir.join("concord-home").join("ui");
+                let url = "https://github.com/Zephyruso/zashboard/releases/latest/download/dist-no-fonts.zip";
+                println!("下载 zashboard: {url}");
+                let zip = std::env::temp_dir().join("zashboard-dist.zip");
+                let dl = std::process::Command::new("curl")
+                    .args(["-fL", "--connect-timeout", "15", "-o"])
+                    .arg(&zip).arg(url).status();
+                match dl {
+                    Ok(st) if st.success() => {
+                        let _ = std::fs::remove_dir_all(&ui_dir);
+                        std::fs::create_dir_all(&ui_dir).map_err(|e| e.to_string())?;
+                        let un = std::process::Command::new("python3")
+                            .args(["-c", "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])"])
+                            .arg(&zip).arg(&ui_dir).status();
+                        match un {
+                            Ok(st) if st.success() && ui_dir.join("index.html").exists() => {
+                                chown_to_data_owner(&store.dir, &store.dir.join("concord-home"));
+                                println!("zashboard 已装到 {}", ui_dir.display());
+                                println!("在你的 YAML 顶层加两行 (已有则不用):");
+                                println!("  external-ui: ui");
+                                println!("  external-ui-name: zashboard");
+                                println!("重启服务后打开 http://<LXC-IP>:<controller端口>/ui/");
+                            }
+                            _ => println!("解压失败, 请确认 python3 可用后重试"),
+                        }
+                    }
+                    _ => println!("下载失败, 请检查网络后重试 (也可手动下载 dist-no-fonts.zip 解压到 {})",
+                        ui_dir.display()),
+                }
+            }
+            "9" => {
+                let name = ask("证书域名或 IP (回车=localhost): ");
+                let name = if name.is_empty() { "localhost".to_string() } else { name };
+                let cert_dir = store.dir.join("certs");
+                std::fs::create_dir_all(&cert_dir).map_err(|e| e.to_string())?;
+                let cert = cert_dir.join("cert.pem");
+                let key = cert_dir.join("key.pem");
+                let san = if name.parse::<std::net::IpAddr>().is_ok() {
+                    format!("IP:{name}")
+                } else { format!("DNS:{name}") };
+                let st = std::process::Command::new("openssl")
+                    .args(["req", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1", "-keyout"])
+                    .arg(&key).arg("-out").arg(&cert)
+                    .args(["-days", "3650", "-nodes", "-subj",
+                        &format!("/CN={name}"), "-addext",
+                        &format!("subjectAltName={san}")])
+                    .status();
+                match st {
+                    Ok(st) if st.success() => {
+                        chown_to_data_owner(&store.dir, &cert_dir);
+                        println!("证书: {}", cert.display());
+                        println!("私钥: {}", key.display());
+                        if let Ok(out) = std::process::Command::new("openssl")
+                            .args(["x509", "-in"]).arg(&cert)
+                            .args(["-noout", "-fingerprint", "-sha256"]).output() {
+                            println!("{}", String::from_utf8_lossy(&out.stdout).trim());
+                        }
+                        println!("在 Concord 入站 (listeners) 里引用:");
+                        println!("    certificate: {}", cert.display());
+                        println!("    private-key: {}", key.display());
+                        println!("客户端用 skip-cert-verify 或上面的 SHA256 指纹校验。");
+                    }
+                    _ => println!("生成失败, 请确认 openssl 已安装 (apt-get install -y openssl)"),
+                }
             }
             "0" | "" => break,
             _ => println!("无效选择"),
