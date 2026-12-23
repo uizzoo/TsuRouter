@@ -35,8 +35,13 @@ fn yaml_to_json(v: serde_yaml::Value) -> Value {
 /// format; rendering back to YAML is done by the Concord renderer).
 pub fn parse_profile_yaml(content: &str) -> Result<Map<String, Value>, String> {
     if content.len() > 8 * 1024 * 1024 { return Err("YAML 文件超过 8MB".into()); }
-    let value: serde_yaml::Value = serde_yaml::from_str(content)
+    let mut value: serde_yaml::Value = serde_yaml::from_str(content)
         .map_err(|e| format!("YAML 解析失败: {e}"))?;
+    // Expand YAML anchors/merge keys (<<: *classical_text): mihomo profiles
+    // commonly template rule-providers this way, and Concord only sees the
+    // rendered file, so type/behavior/format must be materialized here.
+    value.apply_merge()
+        .map_err(|e| format!("YAML 锚点展开失败: {e}"))?;
     match yaml_to_json(value) {
         Value::Object(map) => {
             if map.is_empty() { return Err("YAML 配置为空".into()); }
@@ -182,6 +187,27 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
     }
     root.insert("proxy-groups".into(), Value::Array(groups));
 
+    // --- providers: mihomo infers a missing vehicle type from url/path/
+    // payload; Concord requires it explicitly ("unsupported vehicle type: ").
+    for key in ["rule-providers", "proxy-providers"] {
+        if let Some(providers) = root.get_mut(key).and_then(|v| v.as_object_mut()) {
+            for (_, provider) in providers.iter_mut() {
+                let Some(obj) = provider.as_object_mut() else { continue };
+                let missing = obj.get("type")
+                    .and_then(|t| t.as_str()).map(|t| t.is_empty()).unwrap_or(true);
+                if missing {
+                    let inferred = if obj.contains_key("url") { Some("http") }
+                        else if obj.contains_key("payload") { Some("inline") }
+                        else if obj.contains_key("path") { Some("file") }
+                        else { None };
+                    if let Some(t) = inferred {
+                        obj.insert("type".into(), json!(t));
+                    }
+                }
+            }
+        }
+    }
+
     // --- rules: preserve the file's rules verbatim ---
     let mut rules: Vec<Value> = arr(&root, "rules").into_iter().cloned().collect();
     if rules.is_empty() {
@@ -251,6 +277,7 @@ mod tests {
     const SAMPLE: &str = r#"
 mixed-port: 7890
 mode: rule
+domain_text: &domain_text {type: http, behavior: domain, format: text, interval: 86400}
 dns:
   enable: true
   enhanced-mode: fake-ip
@@ -280,12 +307,7 @@ proxy-groups:
     url: "https://www.gstatic.com/generate_204"
     interval: 300
 rule-providers:
-  cn-domain:
-    type: http
-    behavior: domain
-    url: "https://example.com/cn.yaml"
-    path: ./rules/cn.yaml
-    interval: 86400
+  cn-domain: {<<: *domain_text, url: "https://example.com/cn.yaml"}
 rules:
   - RULE-SET,cn-domain,DIRECT
   - GEOIP,CN,DIRECT
@@ -316,6 +338,9 @@ rules:
         // Profile rules/providers preserved verbatim
         assert!(yaml.contains("RULE-SET,cn-domain,DIRECT"));
         assert!(yaml.contains("airport"));
+        // Anchor merge keys expanded: provider type/behavior materialized
+        assert!(yaml.contains("\"behavior\": \"domain\""), "{yaml}");
+        assert!(!yaml.contains("<<"), "{yaml}");
         assert!(yaml.contains("MATCH,🚀 节点选择"));
         // Controller forced to loopback with internal secret
         assert!(yaml.contains("127.0.0.1:19090"));
