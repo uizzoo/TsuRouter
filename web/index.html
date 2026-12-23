@@ -61,7 +61,7 @@
         <div class="card"><h3>快速导入</h3>
           <textarea id="import-text" rows="5" placeholder="粘贴 tsubasa:// / vless:// / trojan:// / ss:// 链接（可多行、可 base64 订阅）"></textarea>
           <button class="primary" id="import-btn">导入节点</button>
-          <p class="muted">tsubasa 节点会自动进入统一策略组，与普通节点自由切换。</p></div>
+          <p class="muted">每个 tsubasa 节点会在 Concord 里生成同名 socks5 节点并进入主策略组。</p></div>
       </div>
     </section>
 
@@ -84,7 +84,7 @@
     <section id="view-subscriptions" class="view hidden">
       <div class="card"><h3>YAML 配置文件（mihomo / Concord）</h3>
         <p class="muted">放一个完整的 YAML：里面的订阅（proxy-providers）、节点、策略组、
-        规则与 DNS 都会保留；激活后 TsuRouter 把 tsubasa 节点注入主策略组与 TSUBASA 组，
+        规则与 DNS 都会保留；激活后 TsuRouter 只添加每个 tsubasa 节点对应的同名 socks5 节点并加入主策略组，
         与文件里的节点一起切换。controller/secret 由面板接管为回环访问。</p>
         <div class="row">
           <input type="file" id="profile-file" accept=".yaml,.yml,.txt">
@@ -139,6 +139,17 @@
 
     <section id="view-system" class="view hidden">
       <div class="grid">
+        <div class="card"><h3>面板与 zashboard</h3>
+          <label class="check"><input type="checkbox" id="set-panel"> 启用 Web 面板（关闭后裸核运行）</label>
+          <label>Concord controller（zashboard 后端，带 secret）
+            <input id="set-controller" placeholder="0.0.0.0:19090"></label>
+          <p class="muted">日常选节点、看连接、测延迟用 zashboard：后端填
+            <code>http://&lt;LXC-IP&gt;:19090</code>，secret 在 SSH 菜单
+            「5) 显示 zashboard 连接信息」查看（不要外发）。
+            面板关闭后，导入节点与重新打开面板都在 SSH 里运行
+            <code>tr</code>，改完执行
+            <code>systemctl restart tsurouter</code>。</p>
+          <button class="primary" id="save-panel">保存面板 / controller 设置</button></div>
         <div class="card"><h3>诊断</h3><pre id="diagnostics" class="pre"></pre>
           <button id="refresh-diag">重新检测</button></div>
         <div class="card"><h3>备份与恢复</h3>

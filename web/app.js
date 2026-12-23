@@ -158,6 +158,8 @@ function renderAll() {
   $("#set-cn").checked = state.settings.chinaDirect;
   $("#set-quic").checked = state.settings.blockQuicUdp443;
   $("#set-mode").value = state.settings.mode;
+  $("#set-panel").checked = state.settings.panelEnabled !== false;
+  $("#set-controller").value = state.settings.concordController || "0.0.0.0:19090";
 }
 function nodeTable(nodes, kind) {
   const filter = ($("#node-filter").value || "").toLowerCase();
@@ -220,8 +222,26 @@ function allMembers() {
     ...state.groups.map(g => g.name), "DIRECT", "REJECT",
     ...state.subscriptions.filter(s => s.kind === "concord").map(s => "provider:" + s.name)];
 }
-function renderGroups() {
-  $("#groups").innerHTML = state.groups.map(g => `
+async function renderGroups() {
+  // Live groups from Concord controller (includes YAML profile groups and
+  // subscription provider nodes), then manually defined groups.
+  let live = "";
+  try {
+    const r = await api("/api/v1/proxies");
+    const proxies = r.proxies || {};
+    const groups = Object.values(proxies).filter(p => Array.isArray(p.all));
+    live = groups.map(g => `
+    <div class="card"><h3>${esc(g.name)} <span class="badge">${esc(g.type)}</span>
+      <span class="muted">当前: ${esc(g.now || "—")}</span></h3>
+      <div>${g.all.map(m =>
+        `<span class="member ${g.now === m ? "selected" : ""}"
+          ${g.type === "Selector" ? `data-select-group="${esc(g.name)}" data-member="${esc(m)}"` : ""}>${esc(m)}</span>`).join("")}
+      </div></div>`).join("");
+    if (!groups.length) live = `<div class="card muted">Concord 未运行或暂无策略组，启动核心后刷新。</div>`;
+  } catch (e) {
+    live = `<div class="card muted">读取 Concord 策略组失败：${esc(e.message)}（核心未启动？）</div>`;
+  }
+  $("#groups").innerHTML = live + state.groups.map(g => `
     <div class="card"><h3>${esc(g.name)} <span class="badge">${esc(g.kind)}</span></h3>
       <div>${(g.members.length ? g.members : allMembers()).map(m =>
         `<span class="member ${g.selected === m ? "selected" : ""}"
@@ -438,6 +458,17 @@ $("#save-settings").onclick = async () => {
     blockQuicUdp443: $("#set-quic").checked, mode: $("#set-mode").value };
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
     toast("设置已保存"); refreshState(); } catch (e) { toast(e.message); }
+};
+$("#save-panel").onclick = async () => {
+  const panelEnabled = $("#set-panel").checked;
+  if (!panelEnabled && !confirm("关闭 Web 面板后将裸核运行：日常管理用 zashboard，导入节点/重新打开面板需 SSH 输入 tr。确定关闭？")) return;
+  const settings = { ...state.settings, panelEnabled,
+    concordController: $("#set-controller").value.trim() };
+  try { await api("/api/v1/settings", { method: "PUT", body: settings });
+    if (!panelEnabled) { toast("面板已关闭，正在切换到裸核状态页…");
+      setTimeout(() => location.reload(), 800); }
+    else { toast("面板 / controller 设置已保存"); refreshState(); } }
+  catch (e) { toast(e.message); }
 };
 $("#show-plan").onclick = async () => {
   const plan = await api("/api/v1/system/transparent-plan");
