@@ -143,6 +143,7 @@
           <label class="check"><input type="checkbox" id="set-panel"> 启用 Web 面板（关闭后裸核运行）</label>
           <label>Concord controller（zashboard 后端，带 secret）
             <input id="set-controller" placeholder="0.0.0.0:19090"></label>
+            <p class="muted">仅在未激活 YAML 配置时生效；激活 YAML 后 controller/secret 完全按 YAML 原样，不改。</p>
           <p class="muted">日常选节点、看连接、测延迟用 zashboard：后端填
             <code>http://&lt;LXC-IP&gt;:19090</code>，secret 在 SSH 菜单
             「5) 显示 zashboard 连接信息」查看（不要外发）。
