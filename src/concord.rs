@@ -79,8 +79,120 @@ pub(crate) fn yaml_value(v: &Value, indent: usize) -> String {
 }
 
 /// Default rule set: LAN/private direct, optional CN direct, QUIC handling, MATCH.
-pub fn effective_rules(state: &AppState) -> Vec<String> {
+
+/// Resolve a tsubasa server host to IPs for the anti-loop direct rule.
+/// Domain names are queried against a public resolver directly, bypassing
+/// the system DNS that Concord's fake-ip hijack may answer with 198.18.x.x.
+fn resolve_host_ips(host: &str) -> Vec<std::net::IpAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() { return vec![ip]; }
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<std::collections::HashMap<String,
+        (std::time::Instant, Vec<std::net::IpAddr>)>>> = Mutex::new(None);
+    if let Ok(mut cache) = CACHE.lock() {
+        let cache = cache.get_or_insert_with(Default::default);
+        if let Some((at, ips)) = cache.get(host) {
+            if at.elapsed() < std::time::Duration::from_secs(600) {
+                return ips.clone();
+            }
+        }
+    }
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for qtype in [1u16, 28] { // A, AAAA
+        for resolver in ["223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53"] {
+            if let Some(found) = dns_query(host, qtype, resolver) {
+                for ip in found { if !ips.contains(&ip) { ips.push(ip); } }
+                break;
+            }
+        }
+    }
+    // Never pin a fake-ip answer as the server address.
+    ips.retain(|ip| !matches!(ip, std::net::IpAddr::V4(v4)
+        if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18));
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.get_or_insert_with(Default::default)
+            .insert(host.to_string(), (std::time::Instant::now(), ips.clone()));
+    }
+    ips
+}
+
+fn dns_query(host: &str, qtype: u16, resolver: &str) -> Option<Vec<std::net::IpAddr>> {
+    use std::net::UdpSocket;
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&[0x54, 0x52, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00]);
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 { return None; }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(1500))).ok()?;
+    sock.connect(resolver).ok()?;
+    sock.send(&pkt).ok()?;
+    let mut buf = [0u8; 2048];
+    let n = sock.recv(&mut buf).ok()?;
+    let buf = &buf[..n];
+    if buf.len() < 12 { return None; }
+    let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    let skip_name = |mut pos: usize| -> Option<usize> {
+        loop {
+            let len = *buf.get(pos)? as usize;
+            if len == 0 { return Some(pos + 1); }
+            if len & 0xc0 == 0xc0 { return Some(pos + 2); }
+            pos += 1 + len;
+        }
+    };
+    for _ in 0..qd { pos = skip_name(pos)? + 4; }
+    let mut ips = Vec::new();
+    for _ in 0..an {
+        pos = skip_name(pos)?;
+        if pos + 10 > buf.len() { break; }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        let rdata = buf.get(pos + 10..pos + 10 + rdlen)?;
+        match (rtype, rdlen) {
+            (1, 4) => ips.push(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]))),
+            (28, 16) => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(rdata);
+                ips.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+            }
+            _ => {}
+        }
+        pos += 10 + rdlen;
+    }
+    Some(ips)
+}
+
+/// Anti-loop rules: yamabiko's own UDP to each tsubasa server must go
+/// DIRECT, never back into the Concord TUN. Single-IP rules only
+/// (/32 and /128), prepended to the profile's rules at render time;
+/// the user's YAML file itself is not modified.
+pub fn anti_loop_rules(state: &AppState) -> Vec<String> {
     let mut rules: Vec<String> = Vec::new();
+    for node in state.tsubasa_nodes.iter().filter(|n| n.enabled) {
+        let host = node.server.rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+            .unwrap_or(&node.server);
+        for ip in resolve_host_ips(host) {
+            let rule = match ip {
+                std::net::IpAddr::V4(v4) => format!("IP-CIDR,{v4}/32,DIRECT,no-resolve"),
+                std::net::IpAddr::V6(v6) => format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve"),
+            };
+            if !rules.contains(&rule) { rules.push(rule); }
+        }
+    }
+    rules
+}
+
+pub fn effective_rules(state: &AppState) -> Vec<String> {
+    let mut rules: Vec<String> = anti_loop_rules(state);
     rules.push("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".into());
     rules.push("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".into());
     rules.push("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".into());
@@ -364,6 +476,17 @@ mod tests {
         st.proxy_nodes.push(v);
         st.groups[1].members = vec!["HK-Tsu".into(), "JP-VLESS".into()];
         st
+    }
+    #[test]
+    fn anti_loop_rules_single_ip() {
+        let mut st = AppState::default();
+        let n = crate::tsubasa::parse_tsubasa_uri(
+            "tsubasa://pw@203.0.113.7:15300?look=quic&sni=www.bing.com#HK-Tsu").unwrap();
+        crate::tsubasa::import_tsubasa_nodes(&mut st, vec![n], "manual");
+        assert_eq!(anti_loop_rules(&st),
+            vec!["IP-CIDR,203.0.113.7/32,DIRECT,no-resolve".to_string()]);
+        let yaml = render_concord_yaml(&st).unwrap();
+        assert!(yaml.contains("IP-CIDR,203.0.113.7/32,DIRECT,no-resolve"), "{yaml}");
     }
     #[test]
     fn tsubasa_appears_in_unified_group() {

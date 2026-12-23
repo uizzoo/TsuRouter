@@ -322,12 +322,32 @@ fn menu(store: &Store) -> Result<(), String> {
                 }
             }
             "9" => {
-                let name = ask("证书域名或 IP (回车=localhost): ");
-                let name = if name.is_empty() { "localhost".to_string() } else { name };
-                let cert_dir = store.dir.join("certs");
-                std::fs::create_dir_all(&cert_dir).map_err(|e| e.to_string())?;
-                let cert = cert_dir.join("cert.pem");
-                let key = cert_dir.join("key.pem");
+                let name = ask("证书域名或 IP (回车=随机域名): ");
+                let name = if name.is_empty() {
+                    let rand: String = tsurouter::auth::random_token()
+                        .chars().take(12).collect();
+                    format!("{rand}.example.com")
+                } else { name };
+                println!("证书域名: {name}");
+                // Concord only reads certificate files inside its home
+                // directory; a path outside (e.g. /etc/concord/certs)
+                // silently skips the listener.
+                let default_dir = store.dir.join("concord-home").join("certs");
+                let dir = ask(&format!("证书目录 (回车={}): ", default_dir.display()));
+                let cert_dir = if dir.is_empty() {
+                    default_dir
+                } else { std::path::PathBuf::from(dir) };
+                let cert_dir = match std::fs::create_dir_all(&cert_dir) {
+                    Ok(()) => cert_dir,
+                    Err(_) => {
+                        let fallback = store.dir.join("certs");
+                        std::fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
+                        println!("{} 不可写, 改存 {}", cert_dir.display(), fallback.display());
+                        fallback
+                    }
+                };
+                let cert = cert_dir.join("self-signed.crt");
+                let key = cert_dir.join("self-signed.key");
                 let san = if name.parse::<std::net::IpAddr>().is_ok() {
                     format!("IP:{name}")
                 } else { format!("DNS:{name}") };
@@ -349,9 +369,9 @@ fn menu(store: &Store) -> Result<(), String> {
                             .args(["-noout", "-fingerprint", "-sha256"]).output() {
                             println!("{}", String::from_utf8_lossy(&out.stdout).trim());
                         }
-                        println!("在 Concord 入站 (listeners) 里引用:");
-                        println!("    certificate: {}", cert.display());
-                        println!("    private-key: {}", key.display());
+                        println!("在 Concord 入站 (listeners) 里引用 (证书必须在 Concord home 内):");
+                        println!("    certificate: certs/self-signed.crt");
+                        println!("    private-key: certs/self-signed.key");
                         println!("客户端用 skip-cert-verify 或上面的 SHA256 指纹校验。");
                     }
                     _ => println!("生成失败, 请确认 openssl 已安装 (apt-get install -y openssl)"),
