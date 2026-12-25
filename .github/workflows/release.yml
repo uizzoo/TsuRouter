@@ -5,7 +5,16 @@ on:
 permissions:
   contents: write
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: bash -n scripts/install.sh scripts/update.sh scripts/uninstall.sh
+      - run: node --check web/app.js
   build:
+    needs: test
     strategy:
       matrix:
         include:
