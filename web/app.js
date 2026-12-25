@@ -169,6 +169,7 @@ function nodeTable(nodes, kind) {
     <td>${esc(n.transport || n.kind || "")}${n.look ? " · look=" + esc(n.look) : ""}${n.obfs ? " · obfs" : ""}</td>
     <td>${n.enabled ? "启用" : "禁用"}</td>
     <td><button data-delay="${esc(n.name)}">测延迟</button>
+        <button data-toggle-${kind}="${esc(n.id)}">${n.enabled ? "禁用" : "启用"}</button>
         <button data-edit-${kind}="${esc(n.id)}">编辑</button>
         <button data-del-${kind}="${esc(n.id)}">删除</button></td></tr>`).join("");
   return rows ? `<table><tr><th>名称</th><th>服务器</th><th>协议</th><th>状态</th><th></th></tr>${rows}</table>`
@@ -186,8 +187,17 @@ function renderNodes() {
   });
   $$("[data-del-tsubasa]").forEach(b => b.onclick = () => del(`/api/v1/tsubasa/nodes/${b.dataset.delTsubasa}`));
   $$("[data-del-proxy]").forEach(b => b.onclick = () => del(`/api/v1/proxy/nodes/${b.dataset.delProxy}`));
+  $$("[data-toggle-tsubasa]").forEach(b => b.onclick = () => toggleNode("tsubasa", b.dataset.toggleTsubasa));
+  $$("[data-toggle-proxy]").forEach(b => b.onclick = () => toggleNode("proxy", b.dataset.toggleProxy));
   $$("[data-edit-tsubasa]").forEach(b => b.onclick = () => editTsubasa(b.dataset.editTsubasa));
   $$("[data-edit-proxy]").forEach(b => b.onclick = () => editProxy(b.dataset.editProxy));
+}
+function toggleNode(kind, id) {
+  const list = kind === "tsubasa" ? state.tsubasaNodes : state.proxyNodes;
+  const n = list.find(x => x.id === id); if (!n) return;
+  api(`/api/v1/${kind}/nodes/${id}`, { method: "PUT", body: { ...n, enabled: !n.enabled } })
+    .then(() => { toast(n.enabled ? "已禁用" : "已启用"); refreshState(); })
+    .catch(e => toast(e.message));
 }
 async function del(path) {
   if (!confirm("确定删除？")) return;
@@ -225,35 +235,107 @@ function allMembers() {
     ...state.groups.map(g => g.name), "DIRECT", "REJECT",
     ...state.subscriptions.filter(s => s.kind === "concord").map(s => "provider:" + s.name)];
 }
+// Policy-group collapse state, persisted across rerenders/reloads.
+// Map of "live:<name>" / "manual:<name>" -> true(collapsed)/false(expanded).
+// Groups the user never toggled default to collapsed when there are many
+// groups (>8) or the group has many members (>20).
+const GROUP_COLLAPSE_KEY = "tsurouter.groupCollapsed.v1";
+let groupCollapse = {};
+try { groupCollapse = JSON.parse(localStorage.getItem(GROUP_COLLAPSE_KEY) || "{}") || {}; } catch { groupCollapse = {}; }
+let lastLiveGroups = null; // cached for search / expand-all without refetch
+function saveGroupCollapse() {
+  try { localStorage.setItem(GROUP_COLLAPSE_KEY, JSON.stringify(groupCollapse)); } catch {}
+}
+function groupCollapsed(key, memberCount, totalGroups, searching) {
+  if (searching) return false; // search matches auto-expand
+  if (key in groupCollapse) return !!groupCollapse[key];
+  return totalGroups > 8 || memberCount > 20;
+}
+function groupCard(key, titleHtml, bodyHtml, collapsed) {
+  return `<div class="card group-card ${collapsed ? "collapsed" : ""}" data-group-key="${esc(key)}">
+    <h3 class="group-head" data-toggle-group="${esc(key)}" role="button" tabindex="0"
+      aria-expanded="${collapsed ? "false" : "true"}" title="点击折叠/展开">
+      <span class="chev">${collapsed ? "▸" : "▾"}</span>${titleHtml}</h3>
+    <div class="group-body">${bodyHtml}</div></div>`;
+}
+function setGroupCollapsedDom(card, collapsed) {
+  card.classList.toggle("collapsed", collapsed);
+  const head = card.querySelector("[data-toggle-group]");
+  if (head) {
+    head.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    const chev = head.querySelector(".chev");
+    if (chev) chev.textContent = collapsed ? "▸" : "▾";
+  }
+}
 async function renderGroups() {
   // Live groups from Concord controller (includes YAML profile groups and
   // subscription provider nodes), then manually defined groups.
-  let live = "";
   try {
     const r = await api("/api/v1/proxies");
     const proxies = r.proxies || {};
-    const groups = Object.values(proxies).filter(p => Array.isArray(p.all));
-    live = groups.map(g => `
-    <div class="card"><h3>${esc(g.name)} <span class="badge">${esc(g.type)}</span>
-      <span class="muted">当前: ${esc(g.now || "—")}</span></h3>
-      <div>${g.all.map(m =>
-        `<span class="member ${g.now === m ? "selected" : ""}"
-          ${g.type === "Selector" ? `data-select-group="${esc(g.name)}" data-member="${esc(m)}"` : ""}>${esc(m)}</span>`).join("")}
-      </div></div>`).join("");
-    if (!groups.length) live = `<div class="card muted">Concord 未运行或暂无策略组，启动核心后刷新。</div>`;
+    lastLiveGroups = Object.values(proxies).filter(p => Array.isArray(p.all));
   } catch (e) {
-    live = `<div class="card muted">读取 Concord 策略组失败：${esc(e.message)}（核心未启动？）</div>`;
+    lastLiveGroups = { error: e.message };
   }
-  $("#groups").innerHTML = live + state.groups.map(g => `
-    <div class="card"><h3>${esc(g.name)} <span class="badge">${esc(g.kind)}</span></h3>
-      <div>${(g.members.length ? g.members : allMembers()).map(m =>
+  paintGroups();
+}
+function paintGroups() {
+  const query = ($("#group-filter")?.value || "").trim().toLowerCase();
+  const searching = !!query;
+  const match = (name, members) => !searching ||
+    name.toLowerCase().includes(query) ||
+    members.some(m => String(m).toLowerCase().includes(query));
+  const liveGroups = Array.isArray(lastLiveGroups) ? lastLiveGroups : [];
+  const total = liveGroups.length + state.groups.length;
+  let live = "";
+  if (lastLiveGroups && lastLiveGroups.error) {
+    live = `<div class="card muted">读取 Concord 策略组失败：${esc(lastLiveGroups.error)}（核心未启动？）</div>`;
+  } else {
+    live = liveGroups.filter(g => match(g.name, g.all)).map(g => {
+      const key = "live:" + g.name;
+      return groupCard(key,
+        `${esc(g.name)} <span class="badge">${esc(g.type)}</span>
+         <span class="muted">${g.all.length} 成员 · 当前: ${esc(g.now || "—")}</span>`,
+        `<div>${g.all.map(m =>
+          `<span class="member ${g.now === m ? "selected" : ""}"
+            ${g.type === "Selector" ? `data-select-group="${esc(g.name)}" data-member="${esc(m)}"` : ""}>${esc(m)}</span>`).join("")}
+        </div>`,
+        groupCollapsed(key, g.all.length, total, searching));
+    }).join("");
+    if (!liveGroups.length) live = `<div class="card muted">Concord 未运行或暂无策略组，启动核心后刷新。</div>`;
+  }
+  const manual = state.groups.filter(g =>
+    match(g.name, g.members.length ? g.members : allMembers())).map(g => {
+    const members = g.members.length ? g.members : allMembers();
+    const key = "manual:" + g.name;
+    return groupCard(key,
+      `${esc(g.name)} <span class="badge">${esc(g.kind)}</span>
+       <span class="muted">${members.length} 成员 · 当前: ${esc(g.selected || "—")}</span>`,
+      `<div>${members.map(m =>
         `<span class="member ${g.selected === m ? "selected" : ""}"
           data-select-group="${esc(g.name)}" data-member="${esc(m)}">${esc(m)}</span>`).join("")}
       </div>
       <div class="row" style="margin-top:.6rem">
         <button data-edit-group="${esc(g.id)}">编辑成员/类型</button>
         <button data-del-group="${esc(g.id)}">删除</button>
-      </div></div>`).join("");
+      </div>`,
+      groupCollapsed(key, members.length, total, searching));
+  }).join("");
+  $("#groups").innerHTML = (live + manual) ||
+    `<div class="card muted">没有匹配「${esc(query)}」的策略组。</div>`;
+  $$("[data-toggle-group]").forEach(head => {
+    const toggle = () => {
+      const card = head.closest(".group-card");
+      const collapsed = !card.classList.contains("collapsed");
+      groupCollapse[head.dataset.toggleGroup] = collapsed;
+      saveGroupCollapse();
+      setGroupCollapsedDom(card, collapsed);
+    };
+    head.onclick = toggle;
+    head.onkeydown = e => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
+    };
+  });
   $$("[data-select-group]").forEach(el => el.onclick = async () => {
     try {
       await api(`/api/v1/groups/${encodeURIComponent(el.dataset.selectGroup)}/select`,
@@ -392,6 +474,16 @@ async function loadDiag() {
 $("#refresh-logs").onclick = loadLogs;
 $("#refresh-diag").onclick = loadDiag;
 $("#node-filter").oninput = renderNodes;
+$("#group-filter").oninput = () => { if (state) paintGroups(); };
+function setAllGroupsCollapsed(collapsed) {
+  $$("#groups .group-card").forEach(card => {
+    groupCollapse[card.dataset.groupKey] = collapsed;
+    setGroupCollapsedDom(card, collapsed);
+  });
+  saveGroupCollapse();
+}
+$("#groups-expand-all").onclick = () => setAllGroupsCollapsed(false);
+$("#groups-collapse-all").onclick = () => setAllGroupsCollapsed(true);
 
 $("#import-btn").onclick = async () => {
   try {
