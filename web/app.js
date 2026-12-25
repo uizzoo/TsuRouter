@@ -117,14 +117,17 @@ function renderCores() {
   const rows = (cores.tsubasa || []).map(n => {
     const m = n.metrics || {};
     return `<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
-      <td>${n.process?.running ? "运行中" : "未运行"}</td>
+      <td>${n.sleeping ? "睡眠中（有流量自动唤醒）" : n.process?.running ? "运行中" : "未运行"}</td>
       <td>${m.rtt_ms != null ? Number(m.rtt_ms).toFixed(0) + " ms" : "—"}</td>
       <td>${m.loss_pct != null ? Number(m.loss_pct).toFixed(3) + "%" : "—"}</td>
       <td>${m.recovered ?? "—"}</td>
-      <td>${m.btlbw_mbps != null ? Number(m.btlbw_mbps).toFixed(1) + " Mbps" : "—"}</td></tr>`;
+      <td>${m.btlbw_mbps != null ? Number(m.btlbw_mbps).toFixed(1) + " Mbps" : "—"}</td>
+      <td>${n.adaptivePaths ? `${n.adaptivePaths.currentPaths}/${n.adaptivePaths.configuredPaths}` +
+        (n.adaptivePaths.enabled && n.adaptivePaths.currentPaths !== n.adaptivePaths.configuredPaths
+          ? ` <span class="muted">${esc(n.adaptivePaths.reason || "")}</span>` : "") : "—"}</td></tr>`;
   }).join("");
   $("#tsubasa-detail").innerHTML = rows
-    ? `<table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th></tr>${rows}</table>`
+    ? `<table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th><th>paths 当前/配置</th></tr>${rows}</table>`
     : `<p class="muted">还没有 tsubasa 节点，导入一条 tsubasa:// 链接试试。</p>`;
 }
 function renderConnections() {
@@ -158,6 +161,15 @@ function renderAll() {
   $("#set-cn").checked = state.settings.chinaDirect;
   $("#set-quic").checked = state.settings.blockQuicUdp443;
   $("#set-mode").value = state.settings.mode;
+  $("#set-adaptive-paths").checked = state.settings.adaptivePaths !== false;
+  $("#set-adaptive-idle-paths").value = state.settings.adaptiveIdlePaths ?? 1;
+  $("#set-adaptive-busy-paths").value = state.settings.adaptiveBusyPaths ?? 0;
+  $("#set-adaptive-idle-mins").value = state.settings.adaptiveIdleMins ?? 5;
+  $("#set-adaptive-busy-secs").value = state.settings.adaptiveBusySecs ?? 30;
+  $("#set-adaptive-busy-kbps").value = state.settings.adaptiveBusyKbps ?? 256;
+  $("#set-adaptive-busy-conns").value = state.settings.adaptiveBusyConns ?? 4;
+  $("#set-adaptive-cooldown").value = state.settings.adaptiveCooldownSecs ?? 120;
+  $("#set-idle-sleep").value = state.settings.yamabikoIdleSleepMins ?? 10;
   $("#set-panel").checked = state.settings.panelEnabled !== false;
   $("#set-controller").value = state.settings.concordController || "0.0.0.0:19090";
 }
@@ -167,7 +179,9 @@ function nodeTable(nodes, kind) {
     <tr><td><span class="badge ${kind === "tsubasa" ? "tsu" : ""}">${kind}</span> <b>${esc(n.name)}</b></td>
     <td>${esc(n.server || n.config?.server || "")}${n.config?.port ? ":" + n.config.port : ""}</td>
     <td>${esc(n.transport || n.kind || "")}${n.look ? " · look=" + esc(n.look) : ""}${n.obfs ? " · obfs" : ""}</td>
-    <td>${n.enabled ? "启用" : "禁用"}</td>
+    <td>${n.enabled ? "启用" : "禁用"}${kind === "tsubasa"
+      ? `<br><span class="muted">注入: ${(n.injectGroups || []).length
+          ? esc(n.injectGroups.join("、")) : "自动"}</span>` : ""}</td>
     <td><button data-delay="${esc(n.name)}">测延迟</button>
         <button data-toggle-${kind}="${esc(n.id)}">${n.enabled ? "禁用" : "启用"}</button>
         <button data-edit-${kind}="${esc(n.id)}">编辑</button>
@@ -176,7 +190,10 @@ function nodeTable(nodes, kind) {
     : `<p class="muted">暂无节点。</p>`;
 }
 function renderNodes() {
-  $("#tsubasa-nodes").innerHTML = nodeTable(state.tsubasaNodes, "tsubasa");
+  const warns = state.injectWarnings || [];
+  $("#tsubasa-nodes").innerHTML =
+    (warns.length ? `<p class="error">⚠ ${warns.map(esc).join("<br>⚠ ")}</p>` : "") +
+    nodeTable(state.tsubasaNodes, "tsubasa");
   $("#proxy-nodes").innerHTML = nodeTable(state.proxyNodes, "proxy");
   $$("[data-delay]").forEach(b => b.onclick = async () => {
     b.textContent = "测试中…";
@@ -203,7 +220,57 @@ async function del(path) {
   if (!confirm("确定删除？")) return;
   await api(path, { method: "DELETE" }); toast("已删除"); refreshState();
 }
-function editTsubasa(id) {
+
+// Group checkbox picker. Only groups that can actually receive the
+// injection are offered: active YAML groups when a profile is active,
+// manual groups otherwise; extraGroups (editing a profile) is exclusive.
+// Resolves to selected names ([] = auto), or null on cancel.
+function availableGroups() {
+  const active = (state.profiles || []).find(p => p.id === state.activeProfileId);
+  if (active) return (active.summary?.groups || []).map(name => ({ name, src: "YAML" }));
+  return (state.groups || []).map(g => ({ name: g.name, src: "手动组" }));
+}
+function pickGroups(title, selected, extraGroups) {
+  return new Promise(resolve => {
+    const sel = new Set(selected || []);
+    const groups = extraGroups
+      ? extraGroups.map(name => ({ name, src: "YAML" }))
+      : availableGroups();
+    // Keep previously-selected groups that no longer exist visible (unchecked
+    // removal is explicit; warning is shown elsewhere).
+    for (const g of sel) if (!groups.some(x => x.name === g)) groups.push({ name: g, src: "不存在" });
+    const overlay = document.createElement("div");
+    overlay.className = "picker-overlay";
+    overlay.innerHTML = `<div class="picker card">
+      <h3>${esc(title)}</h3>
+      <p class="muted">勾选要注入的策略组；全部不勾 = 自动（主选择组）。</p>
+      <input type="search" placeholder="搜索策略组…" class="picker-search">
+      <div class="picker-list"></div>
+      <div class="row"><button class="primary picker-ok">确定</button>
+      <button class="picker-auto">自动（清空）</button>
+      <button class="picker-cancel">取消</button></div></div>`;
+    document.body.appendChild(overlay);
+    const list = overlay.querySelector(".picker-list");
+    const paint = q => {
+      const items = groups.filter(g => g.name.toLowerCase().includes(q.toLowerCase()));
+      list.innerHTML = items.length ? items.map(g =>
+        `<label class="check"><input type="checkbox" value="${esc(g.name)}"
+          ${sel.has(g.name) ? "checked" : ""}> ${esc(g.name)}
+          <span class="muted">${esc(g.src)}</span></label>`).join("")
+        : `<p class="muted">没有匹配的策略组（先激活 YAML 或建手动组）。</p>`;
+      list.querySelectorAll("input").forEach(cb => cb.onchange = () =>
+        cb.checked ? sel.add(cb.value) : sel.delete(cb.value));
+    };
+    paint("");
+    overlay.querySelector(".picker-search").oninput = e => paint(e.target.value);
+    const done = v => { overlay.remove(); resolve(v); };
+    overlay.querySelector(".picker-ok").onclick = () => done([...sel]);
+    overlay.querySelector(".picker-auto").onclick = () => done([]);
+    overlay.querySelector(".picker-cancel").onclick = () => done(null);
+  });
+}
+
+async function editTsubasa(id) {
   const n = state.tsubasaNodes.find(x => x.id === id); if (!n) return;
   const name = prompt("名称", n.name); if (name == null) return;
   const server = prompt("服务器 host:port", n.server); if (server == null) return;
@@ -211,13 +278,35 @@ function editTsubasa(id) {
   const look = prompt("look: 空/quic/tls", n.look); if (look == null) return;
   const sni = prompt("sni 伪装域名", n.sni); if (sni == null) return;
   const paths = prompt("paths 多路径 1-8", n.advanced?.paths ?? 4); if (paths == null) return;
-  const fec = prompt("FEC 残余丢包目标", n.advanced?.fecTarget ?? 0.001); if (fec == null) return;
+  const fecOn = prompt("FEC 启用? y/n", n.advanced?.fecEnabled === false ? "n" : "y"); if (fecOn == null) return;
+  const fecMin = prompt("fec.min 最少修复包 (空或0=自适应, 无丢包不发)", n.advanced?.fecMin ?? "");
+  if (fecMin == null) return;
+  const fec = prompt("FEC 残余丢包目标 fec.target", n.advanced?.fecTarget ?? 0.001); if (fec == null) return;
+  const fecGen = prompt("fec.gen 分组大小", n.advanced?.fecGen ?? 16); if (fecGen == null) return;
+  const harq = prompt("FEC HARQ? y/n", n.advanced?.fecHarq === false ? "n" : "y"); if (harq == null) return;
   const ip = prompt("内层 IP (tun-addr, 空=默认 10.9.0.2/24)", n.ip ?? ""); if (ip == null) return;
   const hop = prompt("hop 间隔 (如 10m, 空=关)", n.advanced?.hop ?? ""); if (hop == null) return;
+  const keepalive = prompt("keepalive 服务器探活间隔 (如 15s/30s/1m, 1s-10m)", n.advanced?.keepalive ?? "15s");
+  if (keepalive == null) return;
+  if (!/^\d+[sm]$/.test(keepalive.trim())) { toast("keepalive 格式应为如 15s、1m"); return; }
+  const nums = [paths, fec, fecGen, fecMin.trim() === "" ? "0" : fecMin];
+  if (nums.some(v => String(v).trim() === "" || !Number.isFinite(Number(v)))) {
+    toast("paths/FEC 必须是数字（fec.target 不能留空）"); return;
+  }
+  if (!Number.isInteger(Number(paths)) || !Number.isInteger(Number(fecGen))
+      || !Number.isInteger(Number(fecMin.trim() === "" ? "0" : fecMin))) {
+    toast("paths/fec.gen/fec.min 必须是整数"); return;
+  }
+  if (n.advanced?.rawToml) toast("注意：该节点有 raw TOML，paths/FEC/keepalive 面板值不生效");
   const adv = { ...n.advanced, paths: Number(paths), fecTarget: Number(fec),
-    hop: hop.trim() ? hop.trim() : null };
+    fecEnabled: fecOn.trim().toLowerCase() !== "n",
+    fecMin: fecMin.trim() === "" || Number(fecMin) === 0 ? null : Number(fecMin),
+    fecGen: Number(fecGen), fecHarq: harq.trim().toLowerCase() !== "n",
+    hop: hop.trim() ? hop.trim() : null, keepalive: keepalive.trim() };
+  const injectGroups = await pickGroups(`节点 ${name} 注入哪些策略组？`, n.injectGroups);
+  if (injectGroups == null) return;
   api(`/api/v1/tsubasa/nodes/${id}`, { method: "PUT",
-    body: { ...n, name, server, transport, look, sni, ip: ip.trim(), advanced: adv } })
+    body: { ...n, name, server, transport, look, sni, ip: ip.trim(), advanced: adv, injectGroups } })
     .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
 }
 function editProxy(id) {
@@ -416,14 +505,12 @@ function renderProfiles() {
   $$("[data-edit-profile]").forEach(b => b.onclick = async () => {
     const p = (state.profiles || []).find(x => x.id === b.dataset.editProfile);
     if (!p) return;
-    const groups = prompt(
-      "把 tsubasa 节点直接注入哪些策略组？逗号分隔，留空=自动（主选择组 + TSUBASA 组）",
-      (p.injectGroups || []).join(","));
-    if (groups == null) return;
+    const injectGroups = await pickGroups(
+      `配置文件 ${p.name}：tsubasa 节点默认注入哪些组？（节点单独设置优先）`, p.injectGroups, p.summary?.groups);
+    if (injectGroups == null) return;
     try {
       const full = await api(`/api/v1/profiles/${p.id}`);
-      await api(`/api/v1/profiles/${p.id}`, { method: "PUT", body: {
-        ...full, injectGroups: groups.split(",").map(s => s.trim()).filter(Boolean) } });
+      await api(`/api/v1/profiles/${p.id}`, { method: "PUT", body: { ...full, injectGroups } });
       toast("已保存"); refreshState();
     } catch (e) { toast(e.message); }
   });
@@ -548,9 +635,25 @@ $("#save-dns").onclick = async () => {
   catch (e) { toast(e.message); }
 };
 $("#save-settings").onclick = async () => {
+  const numIds = ["#set-adaptive-idle-paths", "#set-adaptive-busy-paths",
+    "#set-adaptive-idle-mins", "#set-adaptive-busy-secs", "#set-adaptive-busy-kbps",
+    "#set-adaptive-busy-conns", "#set-adaptive-cooldown", "#set-idle-sleep"];
+  if (numIds.some(id => $(id).value.trim() === ""
+      || !Number.isInteger(Number($(id).value)))) {
+    toast("自适应 paths / 空闲回收参数必须是整数，不能留空"); return;
+  }
   const settings = { ...state.settings, tunEnable: $("#set-tun").checked,
     lanGateway: $("#set-gateway").checked, chinaDirect: $("#set-cn").checked,
-    blockQuicUdp443: $("#set-quic").checked, mode: $("#set-mode").value };
+    blockQuicUdp443: $("#set-quic").checked, mode: $("#set-mode").value,
+    adaptivePaths: $("#set-adaptive-paths").checked,
+    adaptiveIdlePaths: Number($("#set-adaptive-idle-paths").value),
+    adaptiveBusyPaths: Number($("#set-adaptive-busy-paths").value),
+    adaptiveIdleMins: Number($("#set-adaptive-idle-mins").value),
+    adaptiveBusySecs: Number($("#set-adaptive-busy-secs").value),
+    adaptiveBusyKbps: Number($("#set-adaptive-busy-kbps").value),
+    adaptiveBusyConns: Number($("#set-adaptive-busy-conns").value),
+    adaptiveCooldownSecs: Number($("#set-adaptive-cooldown").value),
+    yamabikoIdleSleepMins: Number($("#set-idle-sleep").value) };
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
     toast("设置已保存"); refreshState(); } catch (e) { toast(e.message); }
 };

@@ -125,6 +125,18 @@
           <label class="check"><input type="checkbox" id="set-cn"> 国内直连（GEOSITE/GEOIP CN）</label>
           <label class="check"><input type="checkbox" id="set-quic"> 拒绝 UDP 443（逼 QUIC 回退 TCP）</label>
           <label>模式 <select id="set-mode"><option>rule</option><option>global</option><option>direct</option></select></label>
+          <label class="check"><input type="checkbox" id="set-adaptive-paths"> tsubasa 自适应 paths（空闲 5 分钟合并为单路径省 CPU，流量上来恢复；切换会重启该节点 yamabiko）</label>
+          <div class="grid">
+            <label>空闲 paths <input id="set-adaptive-idle-paths" type="number" min="1" max="8"></label>
+            <label>忙时 paths（0=用节点配置） <input id="set-adaptive-busy-paths" type="number" min="0" max="8"></label>
+            <label>空闲分钟后降 <input id="set-adaptive-idle-mins" type="number" min="1" max="1440"></label>
+            <label>忙持续秒后升 <input id="set-adaptive-busy-secs" type="number" min="1" max="3600"></label>
+            <label>忙流量阈值 KiB/s <input id="set-adaptive-busy-kbps" type="number" min="1"></label>
+            <label>忙连接数阈值 <input id="set-adaptive-busy-conns" type="number" min="1"></label>
+            <label>切换冷却秒 <input id="set-adaptive-cooldown" type="number" min="0" max="86400"></label>
+            <label>tsubasa 空闲回收分钟（0=永不休眠） <input id="set-idle-sleep" type="number" min="0" max="1440"></label>
+          </div>
+          <p class="muted">服务器探活间隔与 FEC 在节点「编辑」里改（keepalive 默认 15s，fec.min 空=自适应）；有流量时每条路径约 0.1 秒的探测是 yamabiko 内核内部行为，不受此设置影响。</p>
           <button class="primary" id="save-settings">保存设置</button>
           <button id="show-plan">查看 nftables / PVE LXC 方案</button>
           <pre id="plan" class="pre hidden"></pre></div>
