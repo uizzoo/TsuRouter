@@ -67,7 +67,7 @@ fn full_panel_flow() {
     assert_eq!(status, 200);
     let (_, body) = http(port, "GET", "/api/v1/config/concord.yaml", Some(&token), None);
     assert!(body.contains("HK-Tsu") && body.contains("SG-Tsu"), "{body}");
-    assert!(body.contains("21000") && body.contains("21003"), "{body}");
+    assert!(body.contains("21000") && body.contains("21004"), "{body}");
     // State must not leak hashes/secret.
     let (_, body) = http(port, "GET", "/api/v1/state", Some(&token), None);
     assert!(!body.contains("pbkdf2"), "{body}");
