@@ -2,6 +2,46 @@ use crate::model::AppState;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+/// Older versions accepted values the new validation rejects (paths>8,
+/// fec.gen>256, keepalive "1h", port base that only fit the old 3-port
+/// stride). Clamp on load so one legacy field cannot freeze every
+/// subsequent panel write.
+fn sanitize_legacy(state: &mut AppState) {
+    for n in &mut state.tsubasa_nodes {
+        let a = &mut n.advanced;
+        if let Some(p) = a.paths { a.paths = Some(p.clamp(1, 8)); }
+        if let Some(g) = a.fec_gen { a.fec_gen = Some(g.clamp(1, 256)); }
+        if let Some(m) = a.fec_min { a.fec_min = Some(m.min(64).min(a.fec_gen.unwrap_or(64))); }
+        if let Some(t) = a.fec_target {
+            if !(t > 0.0 && t < 1.0) { a.fec_target = Some(0.001); }
+        }
+        if let Some(k) = &a.keepalive {
+            if crate::tsubasa::validate_keepalive(k).is_err() {
+                a.keepalive = Some("15s".into());
+            } else {
+                a.keepalive = Some(k.trim().to_string());
+            }
+        }
+    }
+    let st = &mut state.settings;
+    st.adaptive_idle_paths = st.adaptive_idle_paths.clamp(1, 8);
+    if st.adaptive_busy_paths > 8 { st.adaptive_busy_paths = 8; }
+    if st.adaptive_busy_paths > 0 && st.adaptive_idle_paths >= st.adaptive_busy_paths {
+        st.adaptive_idle_paths = st.adaptive_busy_paths.saturating_sub(1).max(1);
+    }
+    st.adaptive_idle_mins = st.adaptive_idle_mins.clamp(1, 1440);
+    st.adaptive_busy_secs = st.adaptive_busy_secs.clamp(1, 3600);
+    st.adaptive_cooldown_secs = st.adaptive_cooldown_secs.min(86400);
+    if st.adaptive_busy_kbps == 0 { st.adaptive_busy_kbps = 256; }
+    if st.adaptive_busy_conns == 0 { st.adaptive_busy_conns = 4; }
+    st.yamabiko_idle_sleep_mins = st.yamabiko_idle_sleep_mins.min(1440);
+    let enabled = state.tsubasa_nodes.iter().filter(|n| n.enabled).count() as u32;
+    if st.yamabiko_port_base == 0
+        || (enabled > 0 && st.yamabiko_port_base as u32 + enabled * 4 - 1 > 65535) {
+        st.yamabiko_port_base = 21000;
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub dir: PathBuf,
@@ -18,14 +58,19 @@ impl Store {
         if state.concord_secret.is_empty() {
             state.concord_secret = crate::auth::random_token();
         }
+        sanitize_legacy(&mut state);
         let store = Self { dir: dir.to_path_buf(), state: Arc::new(RwLock::new(state)) };
         store.save()?;
         Ok(store)
     }
     pub fn save(&self) -> Result<(), String> {
-        let state = self.state.read().unwrap();
-        let text = serde_json::to_string_pretty(&*state).map_err(|e| e.to_string())?;
-        let tmp = self.dir.join("state.json.tmp");
+        let state = self.state.read().unwrap().clone();
+        self.save_state(&state)
+    }
+    fn save_state(&self, state: &AppState) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+        let tmp = self.dir.join(format!("state.json.tmp.{}-{:?}",
+            std::process::id(), std::thread::current().id()));
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
@@ -58,10 +103,14 @@ impl Store {
             *guard = backup;
             return Err(e);
         }
-        let snap = guard.clone();
-        drop(guard);
-        self.save()?;
-        Ok(snap)
+        // Persist while holding the write lock: concurrent updates must
+        // not interleave tmp-file writes/renames, and a save failure
+        // rolls the in-memory state back too.
+        if let Err(e) = self.save_state(&guard) {
+            *guard = backup;
+            return Err(e);
+        }
+        Ok(guard.clone())
     }
     pub fn backup_json(&self) -> Result<String, String> {
         serde_json::to_string_pretty(&self.snapshot()).map_err(|e| e.to_string())
@@ -76,8 +125,46 @@ impl Store {
             incoming.admin_password_hash = current.admin_password_hash;
         }
         if incoming.concord_secret.is_empty() { incoming.concord_secret = current.concord_secret; }
-        *self.state.write().unwrap() = incoming;
-        self.save()?;
-        Ok(self.snapshot())
+        if incoming.viewer_password_hash.is_empty() {
+            incoming.viewer_password_hash = current.viewer_password_hash;
+        }
+        sanitize_legacy(&mut incoming);
+        incoming.validate()?;
+        let mut guard = self.state.write().unwrap();
+        let backup = guard.clone();
+        *guard = incoming;
+        if let Err(e) = self.save_state(&guard) {
+            *guard = backup;
+            return Err(e);
+        }
+        Ok(guard.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_values_sanitized_not_frozen() {
+        let dir = std::env::temp_dir()
+            .join(format!("tsurouter-test-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), r#"{
+          "settings": {"yamabikoPortBase": 65530},
+          "tsubasaNodes": [
+            {"id":"a","name":"A","server":"a.example:1","password":"pw",
+             "advanced":{"paths":12,"fecGen":512,"fecMin":99,"fecTarget":0,"keepalive":"1h"}},
+            {"id":"b","name":"B","server":"b.example:1","password":"pw"}
+          ]}"#).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let st = store.snapshot();
+        assert_eq!(st.settings.yamabiko_port_base, 21000);
+        assert_eq!(st.tsubasa_nodes[0].advanced.paths, Some(8));
+        assert_eq!(st.tsubasa_nodes[0].advanced.keepalive.as_deref(), Some("15s"));
+        assert!(st.validate().is_ok(), "{:?}", st.validate());
+        // Unrelated write works again.
+        assert!(store.update(|s| { s.settings.mode = "global".into(); Ok(()) }).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

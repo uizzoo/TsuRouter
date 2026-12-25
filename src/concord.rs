@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 pub struct TsubasaEndpoint {
     pub node_id: String,
     pub name: String,
-    pub socks_port: u16,
+    pub socks_port: u16, // wake listener (Concord-facing)
+    pub internal_socks_port: u16, // yamabiko itself
     pub control_port: u16,
     pub metrics_port: u16,
 }
@@ -21,9 +22,12 @@ pub struct TsubasaEndpoint {
 pub fn tsubasa_endpoints(state: &AppState) -> Vec<TsubasaEndpoint> {
     let base = state.settings.yamabiko_port_base;
     state.tsubasa_nodes.iter().filter(|n| n.enabled).enumerate().map(|(i, n)| {
-        let off = (i as u16).saturating_mul(3);
+        let off = (i as u16).saturating_mul(4);
         TsubasaEndpoint { node_id: n.id.clone(), name: n.name.clone(),
-            socks_port: base + off, control_port: base + off + 1, metrics_port: base + off + 2 }
+            socks_port: base.saturating_add(off),
+            internal_socks_port: base.saturating_add(off).saturating_add(1),
+            control_port: base.saturating_add(off).saturating_add(2),
+            metrics_port: base.saturating_add(off).saturating_add(3) }
     }).collect()
 }
 
@@ -91,7 +95,10 @@ fn resolve_host_ips(host: &str) -> Vec<std::net::IpAddr> {
     if let Ok(mut cache) = CACHE.lock() {
         let cache = cache.get_or_insert_with(Default::default);
         if let Some((at, ips)) = cache.get(host) {
-            if at.elapsed() < std::time::Duration::from_secs(600) {
+            // Negative results expire fast: a transient DNS failure
+            // must not leave the anti-loop rule missing for 10 minutes.
+            let ttl = if ips.is_empty() { 60 } else { 600 };
+            if at.elapsed() < std::time::Duration::from_secs(ttl) {
                 return ips.clone();
             }
         }
@@ -136,6 +143,8 @@ fn dns_query(host: &str, qtype: u16, resolver: &str) -> Option<Vec<std::net::IpA
     let n = sock.recv(&mut buf).ok()?;
     let buf = &buf[..n];
     if buf.len() < 12 { return None; }
+    // Transaction id + QR bit: ignore stray/spoofed datagrams.
+    if buf[0] != 0x54 || buf[1] != 0x52 || buf[2] & 0x80 == 0 { return None; }
     let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
     let mut pos = 12usize;
@@ -253,19 +262,45 @@ pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
             "health-check": {"enable": true, "url": "https://www.gstatic.com/generate_204", "interval": 300}
         }));
     }
-    // Groups: expand provider: members into `use:`, auto-fill empty AUTO.
-    let all_nodes: Vec<String> = endpoints.iter().map(|e| e.name.clone())
-        .chain(state.proxy_nodes.iter().filter(|n| n.enabled).map(|n| n.name.clone())).collect();
+    // Groups: expand provider: members into `use:`. Disabled nodes are
+    // filtered out (their proxy does not exist in the rendered config).
+    let live: std::collections::HashSet<String> =
+        state.outbound_names().into_iter().collect();
+    // Auto injection target for nodes with empty inject_groups: the main
+    // select group, mirroring profile mode (panel promises "自动").
+    let auto_group: Option<String> = ["PROXY", "Proxy", "🚀 节点选择", "节点选择"]
+        .iter().find(|c| state.groups.iter().any(|g| &g.name == *c))
+        .map(|s| s.to_string())
+        .or_else(|| state.groups.iter().find(|g| g.kind == "select")
+            .map(|g| g.name.clone()));
     let mut groups: Vec<Value> = Vec::new();
     for g in &state.groups {
         let mut members: Vec<String> = Vec::new();
         let mut use_providers: Vec<String> = Vec::new();
         for m in &g.members {
             if let Some(p) = m.strip_prefix("provider:") { use_providers.push(p.to_string()); }
-            else if !members.contains(m) { members.push(m.clone()); }
+            else if live.contains(m) && !members.contains(m) { members.push(m.clone()); }
+        }
+        // Per-node injection: explicit groups, or auto main group when
+        // inject_groups is empty.
+        for n in state.tsubasa_nodes.iter().filter(|n| n.enabled) {
+            let want = if n.inject_groups.is_empty() {
+                auto_group.as_deref() == Some(g.name.as_str())
+            } else { n.inject_groups.contains(&g.name) };
+            if want && !members.contains(&n.name) {
+                members.push(n.name.clone());
+            }
         }
         if members.is_empty() && use_providers.is_empty() {
-            members = all_nodes.clone();
+            // Empty group: fill with proxy nodes + tsubasa nodes that are
+            // not restricted to other groups (respect inject_groups).
+            members = state.proxy_nodes.iter().filter(|n| n.enabled)
+                .map(|n| n.name.clone())
+                .chain(state.tsubasa_nodes.iter().filter(|n| n.enabled
+                    && (n.inject_groups.is_empty()
+                        || n.inject_groups.contains(&g.name)))
+                    .map(|n| n.name.clone()))
+                .collect();
             if members.is_empty() { members.push("DIRECT".into()); }
         }
         let mut obj = serde_json::Map::new();
@@ -345,7 +380,7 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
             // Advanced escape hatch (like TsuXray's full TOML editor): the panel
             // still owns the listen/control/metrics lines appended at the end.
             return format!("{raw}\n\n# --- managed by TsuRouter ---\nsocks-listen = \"127.0.0.1:{}\"\ncontrol = \"127.0.0.1:{}\"\nmetrics = \"127.0.0.1:{}\"\n",
-                ep.socks_port, ep.control_port, ep.metrics_port);
+                ep.internal_socks_port, ep.control_port, ep.metrics_port);
         }
     }
     // yamabiko: several paths (or hop) need the UDP transport, not "auto"
@@ -353,7 +388,9 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
     // and the process exits, so the SOCKS port never opens -> delay 503).
     // Multi-path is the point of tsubasa, so it wins over auto fallback.
     let multi_path = a.paths.map(|p| p > 1).unwrap_or(false) || a.hop.is_some();
-    let transport = if multi_path && node.transport != "udp" {
+    // Only "auto" yields to multi-path; an explicit tcp/faketcp choice
+    // stays (paths/hop are then omitted below as UDP-only).
+    let transport = if multi_path && node.transport == "auto" {
         "udp"
     } else {
         match node.transport.as_str() {
@@ -403,7 +440,7 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
         yaml_str(&format!("{}={}", label, node.server))));
     out.push_str(&format!("active = {}\n", yaml_str(&label)));
     out.push_str(&format!("tun-addr = {}\n", yaml_str(&tun_addr)));
-    out.push_str(&format!("socks-listen = \"127.0.0.1:{}\"\n", ep.socks_port));
+    out.push_str(&format!("socks-listen = \"127.0.0.1:{}\"\n", ep.internal_socks_port));
     out.push_str(&format!("control = \"127.0.0.1:{}\"\n", ep.control_port));
     out.push_str(&format!("metrics = \"127.0.0.1:{}\"\n", ep.metrics_port));
     out.push_str(&format!("transport = {}\n", yaml_str(transport)));
@@ -414,7 +451,7 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
     if let Some(v) = a.tun_mtu { out.push_str(&format!("tun-mtu = {v}\n")); }
     if let Some(v) = &a.max_rate { out.push_str(&format!("max-rate = {}\n", yaml_str(v))); }
     if let Some(v) = &a.conn_window { out.push_str(&format!("conn-window = {}\n", yaml_str(v))); }
-    if let Some(v) = &a.keepalive { out.push_str(&format!("keepalive = {}\n", yaml_str(v))); }
+    if let Some(v) = &a.keepalive { out.push_str(&format!("keepalive = {}\n", yaml_str(v.trim()))); }
     // paths/hop are UDP-only; yamabiko rejects them in TCP transport mode
     // (byJoey/tsubasactl omits them there too).
     let udp_mode = transport == "udp" || transport == "faketcp-auto";
@@ -526,7 +563,7 @@ mod tests {
         let st = state_with_tsubasa();
         let eps = tsubasa_endpoints(&st);
         let toml = render_yamabiko_toml(&st.tsubasa_nodes[0], &eps[0]);
-        assert!(toml.contains("socks-listen = \"127.0.0.1:21000\""));
+        assert!(toml.contains("socks-listen = \"127.0.0.1:21001\""));
         assert!(toml.contains("look = \"quic\""));
         // SOCKS mode needs exits, not nodes
         assert!(toml.contains("exits = [\"HK-Tsu=main.example:15300\"]"), "{toml}");
@@ -544,6 +581,48 @@ mod tests {
         let rules = effective_rules(&state_with_tsubasa());
         assert!(rules[0].contains("127.0.0.0/8"));
         assert_eq!(rules.last().unwrap(), "MATCH,PROXY");
+    }
+    #[test]
+    fn disabling_referenced_node_validates_and_renders() {
+        let mut st = state_with_tsubasa();
+        st.tsubasa_nodes[0].enabled = false; // AUTO still lists HK-Tsu
+        assert!(st.validate().is_ok());
+        let yaml = render_concord_yaml(&st).unwrap();
+        assert!(!yaml.contains("HK-Tsu"), "{yaml}");
+    }
+    #[test]
+    fn manual_inject_auto_and_empty_group_respects_restriction() {
+        let mut st = state_with_tsubasa();
+        st.groups[1].members = vec!["JP-VLESS".into()]; // AUTO explicit
+        st.groups.push(crate::model::PolicyGroup {
+            id: "g-empty".into(), name: "EMPTY".into(), ..Default::default() });
+        // Empty inject_groups = auto main group (PROXY).
+        let yaml = render_concord_yaml(&st).unwrap();
+        let root = crate::profile::parse_profile_yaml(&yaml).unwrap();
+        let members = |name: &str| root["proxy-groups"].as_array().unwrap().iter()
+            .find(|g| g["name"] == name).unwrap()["proxies"].as_array().unwrap()
+            .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>();
+        assert!(members("PROXY").contains(&"HK-Tsu".to_string()), "{yaml}");
+        // Restricted to AUTO: must not leak into EMPTY via auto-fill.
+        st.tsubasa_nodes[0].inject_groups = vec!["AUTO".into()];
+        let yaml = render_concord_yaml(&st).unwrap();
+        let root = crate::profile::parse_profile_yaml(&yaml).unwrap();
+        let members = |name: &str| root["proxy-groups"].as_array().unwrap().iter()
+            .find(|g| g["name"] == name).unwrap()["proxies"].as_array().unwrap()
+            .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>();
+        assert!(members("AUTO").contains(&"HK-Tsu".to_string()));
+        assert!(!members("EMPTY").contains(&"HK-Tsu".to_string()), "{yaml}");
+        assert!(!members("PROXY").contains(&"HK-Tsu".to_string()));
+    }
+    #[test]
+    fn explicit_tcp_transport_not_forced_to_udp_by_paths() {
+        let mut st = state_with_tsubasa();
+        st.tsubasa_nodes[0].transport = "tcp".into();
+        st.tsubasa_nodes[0].advanced.paths = Some(4);
+        let eps = tsubasa_endpoints(&st);
+        let toml = render_yamabiko_toml(&st.tsubasa_nodes[0], &eps[0]);
+        assert!(toml.contains("transport = \"tcp\""), "{toml}");
+        assert!(!toml.contains("paths ="), "{toml}");
     }
     #[test]
     fn duplicate_names_rejected() {

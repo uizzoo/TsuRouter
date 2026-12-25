@@ -46,8 +46,15 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, String> {
             "look" => n.look = v.to_lowercase(),
             "via" => n.via = v,
             "ip" => n.ip = v,
-            "paths" | "x-paths" => n.advanced.paths = v.parse().ok(),
-            "x-fec-target" | "fec-target" => n.advanced.fec_target = v.parse().ok(),
+            "paths" | "x-paths" => n.advanced.paths = Some(v.parse()
+                .map_err(|_| format!("paths 不是数字: {v}"))?),
+            "x-fec-target" | "fec-target" => n.advanced.fec_target = Some(v.parse()
+                .map_err(|_| format!("fec-target 不是数字: {v}"))?),
+            "x-fec-min" => n.advanced.fec_min = Some(v.parse()
+                .map_err(|_| format!("fec-min 不是数字: {v}"))?),
+            "x-fec-gen" => n.advanced.fec_gen = Some(v.parse()
+                .map_err(|_| format!("fec-gen 不是数字: {v}"))?),
+            "x-keepalive" => n.advanced.keepalive = Some(v),
             "x-fec" => n.advanced.fec_enabled = v != "0" && v.to_lowercase() != "false",
             "max-rate" | "x-max-rate" => n.advanced.max_rate = Some(v),
             "hop" | "x-hop" => n.advanced.hop = Some(v),
@@ -103,8 +110,26 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, String> {
         other => return Err(format!("不支持的 look: {other}")),
     }
     if let Some(p) = n.advanced.paths { if !(1..=8).contains(&p) { return Err("paths 必须在 1-8".into()); } }
-    if let Some(t) = n.advanced.fec_target { if !(0.0..1.0).contains(&t) { return Err("fec.target 必须在 (0,1)".into()); } }
+    if let Some(t) = n.advanced.fec_target { if !(t > 0.0 && t < 1.0) { return Err("fec.target 必须在 (0,1)".into()); } }
+    if let Some(k) = &n.advanced.keepalive { validate_keepalive(k)?; }
+    if let Some(g) = n.advanced.fec_gen { if !(1..=256).contains(&g) { return Err("fec.gen 必须在 1-256".into()); } }
+    if let Some(m) = n.advanced.fec_min { if m > 64 { return Err("fec.min 必须在 0-64（空/0=自适应）".into()); } }
     Ok(n)
+}
+
+/// keepalive = idle server-probe interval written to yamabiko.toml
+/// (e.g. "15s", "1m"). Traffic-time per-path probing (~0.1s) is
+/// kernel-internal and not controlled by this setting.
+pub fn validate_keepalive(k: &str) -> Result<(), String> {
+    let k = k.trim();
+    let (num, mult) = if let Some(v) = k.strip_suffix('s') { (v, 1u64) }
+        else if let Some(v) = k.strip_suffix('m') { (v, 60) }
+        else { return Err(format!("keepalive 格式应为秒/分，如 15s、1m: {k}")); };
+    let secs = num.parse::<u64>().ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| format!("keepalive 格式应为秒/分，如 15s、1m: {k}"))?;
+    if !(1..=600).contains(&secs) { return Err("keepalive 必须在 1s-10m".into()); }
+    Ok(())
 }
 
 pub fn urlencoding_decode(s: &str) -> String {
@@ -133,6 +158,12 @@ pub fn tsubasa_uri(n: &TsubasaNode) -> String {
     if !n.ip.is_empty() { q.push(("ip".into(), n.ip.clone())); }
     if let Some(p) = n.advanced.paths { if p != 1 { q.push(("paths".into(), p.to_string())); } }
     if let Some(t) = n.advanced.fec_target { q.push(("x-fec-target".into(), t.to_string())); }
+    if !n.advanced.fec_enabled { q.push(("x-fec".into(), "0".into())); }
+    if let Some(m) = n.advanced.fec_min { q.push(("x-fec-min".into(), m.to_string())); }
+    if let Some(g) = n.advanced.fec_gen { if g != 16 { q.push(("x-fec-gen".into(), g.to_string())); } }
+    if let Some(k) = &n.advanced.keepalive { if k != "15s" { q.push(("x-keepalive".into(), k.clone())); } }
+    if let Some(h) = &n.advanced.hop { q.push(("hop".into(), h.clone())); }
+    if let Some(r) = &n.advanced.max_rate { q.push(("max-rate".into(), r.clone())); }
     for (k, v) in &n.advanced.extra { q.push((k.clone(), v.clone())); }
     let query = if q.is_empty() { String::new() } else {
         format!("?{}", q.iter().map(|(k, v)| format!("{}={}", pct(k), pct(v))).collect::<Vec<_>>().join("&"))
@@ -168,7 +199,10 @@ pub fn import_tsubasa_nodes(state: &mut AppState, incoming: Vec<TsubasaNode>, so
         node.source = source.to_string();
         if let Some(existing) = state.tsubasa_nodes.iter_mut().find(|n| n.dedupe_key() == node.dedupe_key()) {
             let id = existing.id.clone();
-            *existing = node; existing.id = id; updated += 1;
+            let inject = existing.inject_groups.clone();
+            let enabled = existing.enabled;
+            *existing = node; existing.id = id;
+            existing.inject_groups = inject; existing.enabled = enabled; updated += 1;
         } else {
             // Guarantee a unique display name in the unified namespace.
             let base = node.name.clone(); let mut name = base.clone(); let mut i = 2;

@@ -35,7 +35,7 @@ pub struct TsubasaAdvanced {
 impl Default for TsubasaAdvanced {
     fn default() -> Self {
         Self {
-            paths: Some(4), fec_enabled: true, fec_gen: Some(16), fec_min: Some(1),
+            paths: Some(4), fec_enabled: true, fec_gen: Some(16), fec_min: None,
             fec_target: Some(0.001), fec_harq: true, mtu: Some(1452), tun_mtu: Some(1380),
             max_rate: None, conn_window: None, keepalive: Some("15s".into()), hop: None,
             reorder: true, reorder_hold: None, window: Some("auto".into()),
@@ -62,6 +62,9 @@ pub struct TsubasaNode {
     pub via: String,
     pub ip: String, // tunnel address CIDR, may be empty
     pub enabled: bool,
+    /// Policy groups this node's socks5 outbound is injected into.
+    /// Empty = profile inject_groups, else auto main group.
+    pub inject_groups: Vec<String>,
     pub advanced: TsubasaAdvanced,
     pub source: String, // manual | subscription id
 }
@@ -69,7 +72,7 @@ impl Default for TsubasaNode {
     fn default() -> Self {
         Self { id: String::new(), name: String::new(), server: String::new(), password: String::new(),
             transport: "udp".into(), obfs: false, obfs_prefix: String::new(), sni: String::new(),
-            look: String::new(), via: String::new(), ip: String::new(), enabled: true,
+            look: String::new(), via: String::new(), ip: String::new(), enabled: true, inject_groups: Vec::new(),
             advanced: TsubasaAdvanced::default(), source: "manual".into() }
     }
 }
@@ -225,6 +228,18 @@ pub struct RouterSettings {
     pub panel_enabled: bool, // false = bare-core mode, minimal status page only
     pub yamabiko_port_base: u16,
     pub auto_start_cores: bool,
+    /// Idle minutes before a tsubasa node's yamabiko sleeps (0 = never).
+    pub yamabiko_idle_sleep_mins: u32,
+    /// Adaptive paths: idle/low-traffic tsubasa nodes drop to paths=1
+    /// (yamabiko restart), sustained traffic restores configured paths.
+    pub adaptive_paths: bool,
+    pub adaptive_idle_paths: u8,      // paths when idle (default 1)
+    pub adaptive_busy_paths: u8,      // 0 = use each node's configured paths
+    pub adaptive_idle_mins: u32,      // idle minutes before downgrade
+    pub adaptive_busy_secs: u32,      // sustained busy seconds before upgrade
+    pub adaptive_busy_kbps: u32,      // busy traffic threshold KiB/s
+    pub adaptive_busy_conns: u32,     // busy connection threshold
+    pub adaptive_cooldown_secs: u32,  // min seconds between switches
 }
 impl RouterSettings {
     /// Address TsuRouter itself dials to reach the Concord controller.
@@ -259,7 +274,10 @@ impl Default for RouterSettings {
         concord_bin: "/usr/lib/tsurouter/bin/concord".into(),
         yamabiko_bin: "/usr/lib/tsurouter/bin/yamabiko".into(),
         concord_controller: "0.0.0.0:19090".into(), panel_enabled: true,
-        yamabiko_port_base: 21000, auto_start_cores: true,
+        yamabiko_port_base: 21000, auto_start_cores: true, yamabiko_idle_sleep_mins: 10,
+        adaptive_paths: true, adaptive_idle_paths: 1, adaptive_busy_paths: 0,
+        adaptive_idle_mins: 5, adaptive_busy_secs: 30, adaptive_busy_kbps: 256,
+        adaptive_busy_conns: 4, adaptive_cooldown_secs: 120,
     } }
 }
 
@@ -313,6 +331,64 @@ impl AppState {
         if controller.port() == 0 {
             return Err("Concord controller 端口不能为 0".into());
         }
+        let st = &self.settings;
+        if !(1..=8).contains(&st.adaptive_idle_paths) || st.adaptive_busy_paths > 8 {
+            return Err("自适应 paths 必须在 1-8（忙时 0=用节点配置）".into());
+        }
+        if st.adaptive_busy_paths > 0 && st.adaptive_idle_paths >= st.adaptive_busy_paths {
+            return Err("自适应空闲 paths 必须小于忙时 paths".into());
+        }
+        if st.adaptive_idle_mins == 0 || st.adaptive_idle_mins > 1440
+            || st.adaptive_busy_secs == 0 || st.adaptive_busy_secs > 3600
+            || st.adaptive_cooldown_secs > 86400
+            || st.adaptive_busy_kbps == 0 || st.adaptive_busy_conns == 0 {
+            return Err("自适应 paths 参数超出范围（忙阈值不能为 0）".into());
+        }
+        if st.yamabiko_idle_sleep_mins > 1440 {
+            return Err("空闲回收分钟必须在 0-1440（0=永不休眠）".into());
+        }
+        // 4 ports per enabled tsubasa node from yamabiko_port_base.
+        let enabled = self.tsubasa_nodes.iter().filter(|n| n.enabled).count() as u32;
+        if st.yamabiko_port_base == 0 {
+            return Err("yamabiko 端口基数不能为 0".into());
+        }
+        if enabled > 0 {
+            let lo = st.yamabiko_port_base as u32;
+            let hi = lo + enabled * 4 - 1;
+            if hi > 65535 {
+                return Err("yamabiko 端口基数太高，节点端口超出 65535".into());
+            }
+            for (what, port) in [("Concord controller", controller.port()),
+                                 ("mixed-port", st.mixed_port)] {
+                if port != 0 && (lo..=hi).contains(&(port as u32)) {
+                    return Err(format!("yamabiko 端口段 {lo}-{hi} 与 {what} 端口 {port} 冲突"));
+                }
+            }
+        }
+        for n in &self.tsubasa_nodes {
+            let a = &n.advanced;
+            if let Some(p) = a.paths { if !(1..=8).contains(&p) {
+                return Err(format!("节点 {} paths 必须在 1-8", n.name)); } }
+            if let Some(t) = a.fec_target { if !(t > 0.0 && t < 1.0) {
+                return Err(format!("节点 {} fec.target 必须在 (0,1)", n.name)); } }
+            if let Some(g) = a.fec_gen { if !(1..=256).contains(&g) {
+                return Err(format!("节点 {} fec.gen 必须在 1-256", n.name)); } }
+            if let Some(m) = a.fec_min { if m > 64 {
+                return Err(format!("节点 {} fec.min 必须在 0-64（空/0=自适应）", n.name)); } }
+            if let (Some(m), Some(g)) = (a.fec_min, a.fec_gen) {
+                if m > g { return Err(format!("节点 {} fec.min 不能大于 fec.gen", n.name)); }
+            }
+            if let Some(k) = &a.keepalive {
+                let k = k.trim();
+                let secs = k.strip_suffix('s').and_then(|v| v.parse::<u64>().ok())
+                    .or_else(|| k.strip_suffix('m')
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .and_then(|v| v.checked_mul(60)));
+                if !matches!(secs, Some(1..=600)) {
+                    return Err(format!("节点 {} keepalive 应为 1s-10m，如 15s、1m", n.name));
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for name in self.tsubasa_nodes.iter().map(|n| &n.name)
             .chain(self.proxy_nodes.iter().map(|n| &n.name))
@@ -323,7 +399,14 @@ impl AppState {
             }
             if !seen.insert(name.clone()) { return Err(format!("名称重复: {name}（统一策略组要求全局唯一）")); }
         }
-        let names: std::collections::HashSet<String> = self.outbound_names().into_iter().collect();
+        // Disabled nodes still exist as group members (they are filtered
+        // at render); validating against enabled-only names would make
+        // disabling a referenced node impossible.
+        let names: std::collections::HashSet<String> = self.tsubasa_nodes.iter()
+            .map(|n| n.name.clone())
+            .chain(self.proxy_nodes.iter().map(|n| n.name.clone()))
+            .chain(self.groups.iter().map(|g| g.name.clone()))
+            .chain(["DIRECT".to_string(), "REJECT".to_string()]).collect();
         for g in &self.groups {
             if !["select", "url-test", "fallback", "load-balance", "smart"].contains(&g.kind.as_str()) {
                 return Err(format!("策略组 {} 类型不支持: {}", g.name, g.kind));

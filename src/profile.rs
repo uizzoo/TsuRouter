@@ -107,22 +107,30 @@ const MAIN_GROUP_CANDIDATES: &[&str] = &[
 pub fn profile_controller(state: &AppState) -> Option<(String, String)> {
     let id = state.active_profile_id.as_ref()?;
     let profile = state.profiles.iter().find(|p| &p.id == id)?;
-    // Cached: only rescan when the profile actually changes (id, size or
-    // update time), not on every panel metrics tick.
+    // Cached: only rescan when the profile actually changes. Key on a
+    // content hash: a same-length edit (secret rotated in place) must
+    // not serve the stale controller/secret.
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(String, usize, Option<u64>, Option<(String, String)>)>> =
+    static CACHE: Mutex<Option<(String, u64, Option<(String, String)>)>> =
         Mutex::new(None);
-    let key = (profile.id.clone(), profile.content.len(), profile.last_updated_unix);
+    let hash = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        profile.content.hash(&mut h);
+        h.finish()
+    };
+    let key = (profile.id.clone(), hash);
     if let Ok(cache) = CACHE.lock() {
-        if let Some((cid, len, upd, val)) = &*cache {
-            if *cid == key.0 && *len == key.1 && *upd == key.2 {
+        if let Some((cid, hash, val)) = &*cache {
+            if *cid == key.0 && *hash == key.1 {
                 return val.clone();
             }
         }
     }
     let result = scan_controller(profile);
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((key.0, key.1, key.2, result.clone()));
+        *cache = Some((key.0, key.1, result.clone()));
     }
     result
 }
@@ -131,12 +139,22 @@ fn scan_controller(profile: &ProfileFile) -> Option<(String, String)> {
     // Line scan of top-level keys only.
     let mut ctrl = None;
     let mut secret = String::new();
+    let clean = |v: &str| -> String {
+        let v = v.trim();
+        if let Some(q) = v.strip_prefix('"').and_then(|s| s.split('"').next()) {
+            return q.to_string();
+        }
+        if let Some(q) = v.strip_prefix('\'').and_then(|s| s.split('\'').next()) {
+            return q.to_string();
+        }
+        v.split(" #").next().unwrap_or(v).trim().to_string()
+    };
     for line in profile.content.lines() {
         if line.starts_with(|c: char| c.is_whitespace()) { continue; }
         if let Some(v) = line.strip_prefix("external-controller:") {
-            ctrl = Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+            ctrl = Some(clean(v));
         } else if let Some(v) = line.strip_prefix("secret:") {
-            secret = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+            secret = clean(v);
         }
     }
     Some((ctrl?, secret))
@@ -167,8 +185,58 @@ pub fn controller_dial_addr(bind: &str) -> String {
 /// TsuRouter only adds one socks5 proxy per tsubasa node (named after
 /// the node), puts those names in the injection group(s), and prepends
 /// single-IP DIRECT rules for the tsubasa servers (anti-loop).
+
+/// Injection targets that don't exist in the active profile (or manual
+/// groups when no profile): ignored at render, shown in the panel.
+pub fn inject_warnings(state: &AppState) -> Vec<String> {
+    let active = state.active_profile_id.as_ref()
+        .and_then(|id| state.profiles.iter().find(|p| &p.id == id));
+    let group_names: Vec<String> = match active {
+        Some(profile) => match parse_profile_yaml(&profile.content) {
+            Ok(root) => {
+                let mut names = names_of(&root, "proxy-groups");
+                if names.is_empty() {
+                    // Render synthesizes AUTO/PROXY for group-less YAML.
+                    names = vec!["AUTO".into(), "PROXY".into()];
+                }
+                names
+            }
+            // Unparseable YAML: render will fail loudly; don't spam
+            // misleading "group does not exist" warnings here.
+            Err(_) => return Vec::new(),
+        },
+        None => state.groups.iter().map(|g| g.name.clone()).collect(),
+    };
+    let mut warnings: Vec<String> = Vec::new();
+    let mut check = |owner: &str, groups: &[String]| {
+        for g in groups {
+            if !group_names.contains(g) {
+                let w = format!("{owner} 注入组「{g}」不存在，已忽略");
+                if !warnings.contains(&w) { warnings.push(w); }
+            }
+        }
+    };
+    for n in state.tsubasa_nodes.iter().filter(|n| n.enabled) {
+        check(&format!("节点 {}", n.name), &n.inject_groups);
+    }
+    // Profile-level groups only matter for nodes without their own.
+    if let Some(profile) = active {
+        if state.tsubasa_nodes.iter().any(|n| n.enabled && n.inject_groups.is_empty()) {
+            check(&format!("配置文件 {}", profile.name), &profile.inject_groups);
+        }
+    }
+    warnings
+}
+
 pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<String, String> {
     let mut root = parse_profile_yaml(&profile.content)?;
+    for key in ["proxies", "proxy-groups", "rules"] {
+        if let Some(v) = root.get(key) {
+            if !v.is_array() && !v.is_null() {
+                return Err(format!("YAML {key} 必须是列表"));
+            }
+        }
+    }
     let endpoints = tsubasa_endpoints(state);
 
     // --- proxies: profile's own, plus one socks5 per tsubasa node ---
@@ -178,8 +246,15 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
         .collect();
     let mut tsubasa_names: Vec<String> = Vec::new();
     for ep in &endpoints {
+        // Keep suffixing until unique: YAML may already contain both
+        // "A" and "A (tsubasa)".
         let mut name = ep.name.clone();
-        if taken.contains(&name) { name = format!("{name} (tsubasa)"); }
+        let mut i = 1;
+        while taken.contains(&name) {
+            name = if i == 1 { format!("{} (tsubasa)", ep.name) }
+                   else { format!("{} (tsubasa {i})", ep.name) };
+            i += 1;
+        }
         taken.insert(name.clone());
         tsubasa_names.push(name.clone());
         proxies.push(json!({
@@ -187,6 +262,9 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
             "udp": true, "udp-over-tcp": false, "interface-name": "lo"
         }));
     }
+    let profile_proxy_names: Vec<String> = proxies.iter()
+        .filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .filter(|name| !tsubasa_names.contains(name)).collect();
     root.insert("proxies".into(), Value::Array(proxies));
 
     // --- groups: profile groups untouched except tsubasa membership ---
@@ -195,32 +273,57 @@ pub fn render_with_profile(state: &AppState, profile: &ProfileFile) -> Result<St
         .filter_map(|g| g.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
         .collect();
     if groups.is_empty() {
-        let all: Vec<String> = taken.iter().cloned().collect();
+        // Synthesized AUTO gets profile proxies + unrestricted tsubasa
+        // nodes; per-node injection below adds restricted ones only
+        // where they asked (AUTO/PROXY).
+        let mut all: Vec<String> = profile_proxy_names.clone();
+        for (ep, rendered) in endpoints.iter().zip(tsubasa_names.iter()) {
+            let restricted = state.tsubasa_nodes.iter()
+                .find(|n| n.id == ep.node_id)
+                .map(|n| !n.inject_groups.is_empty()
+                    && !n.inject_groups.iter().any(|g| g == "AUTO" || g == "PROXY"))
+                .unwrap_or(false);
+            if !restricted { all.push(rendered.clone()); }
+        }
+        if all.is_empty() { all.push("DIRECT".into()); }
         groups.push(json!({"name": "AUTO", "type": "url-test", "proxies": all,
             "url": "https://www.gstatic.com/generate_204", "interval": 300, "tolerance": 50}));
         groups.push(json!({"name": "PROXY", "type": "select",
             "proxies": ["AUTO", "DIRECT"]}));
     }
-    // Decide injection targets.
-    let inject: Vec<String> = if !profile.inject_groups.is_empty() {
-        profile.inject_groups.clone()
-    } else if let Some(main) = MAIN_GROUP_CANDIDATES.iter()
+    // Decide injection targets per node: node inject_groups wins, then
+    // profile inject_groups, then auto main group. Nonexistent groups are
+    // ignored here and surfaced via inject_warnings().
+    let auto: Vec<String> = if let Some(main) = MAIN_GROUP_CANDIDATES.iter()
         .find(|c| group_names.iter().any(|g| g == *c)) {
         vec![main.to_string()]
     } else {
-        // First select group in the file.
         groups.iter()
             .find(|g| g.get("type").and_then(|t| t.as_str()) == Some("select"))
             .and_then(|g| g.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
             .into_iter().collect()
     };
+    // Map rendered socks name -> target groups.
+    let mut targets: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for (ep, rendered) in endpoints.iter().zip(tsubasa_names.iter()) {
+        let node = state.tsubasa_nodes.iter().find(|n| n.id == ep.node_id);
+        let want: Vec<String> = match node {
+            Some(n) if !n.inject_groups.is_empty() => n.inject_groups.clone(),
+            _ if !profile.inject_groups.is_empty() => profile.inject_groups.clone(),
+            _ => auto.clone(),
+        };
+        targets.insert(rendered.clone(), want);
+    }
     for g in groups.iter_mut() {
         let Some(obj) = g.as_object_mut() else { continue };
         let gname = obj.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-        if inject.contains(&gname) && !tsubasa_names.is_empty() {
+        let add: Vec<&String> = tsubasa_names.iter()
+            .filter(|name| targets.get(*name).map(|t| t.contains(&gname)).unwrap_or(false))
+            .collect();
+        if !add.is_empty() {
             let mut members: Vec<Value> = obj.get("proxies")
                 .and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            for name in &tsubasa_names {
+            for name in add {
                 if !members.iter().any(|m| m.as_str() == Some(name.as_str())) {
                     members.push(json!(name));
                 }
@@ -327,6 +430,68 @@ rules:
         // Rendered output is itself valid YAML
         let reparsed = parse_profile_yaml(&yaml).unwrap();
         assert!(reparsed.contains_key("proxy-groups"));
+    }
+
+    #[test]
+    fn per_node_inject_groups_override_profile() {
+        let mut st = AppState::default();
+        for (name, server) in [("A-Tsu", "a.example:15300"), ("B-Tsu", "b.example:15300")] {
+            let n = crate::tsubasa::parse_tsubasa_uri(
+                &format!("tsubasa://pw@{server}#{}", name)).unwrap();
+            crate::tsubasa::import_tsubasa_nodes(&mut st, vec![n], "manual");
+        }
+        // A -> auto-select group only; B -> nonexistent (ignored + warning).
+        st.tsubasa_nodes[0].inject_groups = vec!["♻️ 自动选择".into()];
+        st.tsubasa_nodes[1].inject_groups = vec!["不存在组".into()];
+        let profile = ProfileFile { id: "p1".into(), name: "airport".into(),
+            content: SAMPLE.into(), inject_groups: vec!["🚀 节点选择".into()],
+            ..Default::default() };
+        st.profiles.push(profile.clone());
+        st.active_profile_id = Some("p1".into());
+        let yaml = render_with_profile(&st, &profile).unwrap();
+        let root = parse_profile_yaml(&yaml).unwrap();
+        let groups = root["proxy-groups"].as_array().unwrap();
+        let members = |name: &str| groups.iter()
+            .find(|g| g["name"] == name).unwrap()["proxies"].as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(members("♻️ 自动选择").contains(&"A-Tsu".to_string()), "{yaml}");
+        assert!(!members("🚀 节点选择").contains(&"A-Tsu".to_string()));
+        assert!(!members("🚀 节点选择").contains(&"B-Tsu".to_string()));
+        let w = inject_warnings(&st);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("不存在组"));
+        // Disabled node excluded everywhere.
+        st.tsubasa_nodes[0].enabled = false;
+        let yaml = render_with_profile(&st, &profile).unwrap();
+        assert!(!yaml.contains("A-Tsu"), "{yaml}");
+    }
+    #[test]
+    fn rendered_name_collision_suffixes_until_unique() {
+        let mut st = AppState::default();
+        for (name, server) in [("A (tsubasa)", "a.example:15300"), ("A", "b.example:15300")] {
+            let n = crate::tsubasa::parse_tsubasa_uri(
+                &format!("tsubasa://pw@{server}#{}", name.replace(' ', "%20"))).unwrap();
+            crate::tsubasa::import_tsubasa_nodes(&mut st, vec![n], "manual");
+        }
+        let content = "proxies:\n  - {name: A, type: direct}\nproxy-groups:\n  - {name: G1, type: select, proxies: [DIRECT]}\n  - {name: G2, type: select, proxies: [DIRECT]}\nrules: [MATCH,G1]\n";
+        st.tsubasa_nodes[0].inject_groups = vec!["G1".into()];
+        st.tsubasa_nodes[1].inject_groups = vec!["G2".into()];
+        let profile = ProfileFile { id: "p1".into(), name: "x".into(),
+            content: content.into(), ..Default::default() };
+        let yaml = render_with_profile(&st, &profile).unwrap();
+        let root = parse_profile_yaml(&yaml).unwrap();
+        let proxy_names: Vec<&str> = root["proxies"].as_array().unwrap().iter()
+            .filter_map(|p| p["name"].as_str()).collect();
+        let mut uniq = proxy_names.clone(); uniq.sort(); uniq.dedup();
+        assert_eq!(proxy_names.len(), uniq.len(), "{yaml}");
+        let groups = root["proxy-groups"].as_array().unwrap();
+        let members = |name: &str| groups.iter().find(|g| g["name"] == name).unwrap()
+            ["proxies"].as_array().unwrap().iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>();
+        assert!(members("G1").contains(&"A (tsubasa)".to_string()), "{yaml}");
+        assert!(members("G2").iter().any(|m| m.starts_with("A (tsubasa")), "{yaml}");
+        assert!(!members("G1").contains(&members("G2")[1].clone()), "{yaml}");
     }
     #[test]
     fn invalid_yaml_rejected() {

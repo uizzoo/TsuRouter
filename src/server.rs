@@ -1,4 +1,4 @@
-use crate::cores::{diagnostics, fetch_url, http_get_json, http_request, CoreManager};
+use crate::cores::{diagnostics, fetch_url, http_get_json, http_request, CoreManager, NodeSample};
 use crate::model::*;
 use crate::store::Store;
 use crate::tsubasa::*;
@@ -112,16 +112,92 @@ impl Response {
 pub fn serve(app: Arc<App>, addr: &str) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("监听 {addr} 失败: {e}"))?;
     eprintln!("TsuRouter panel listening on http://{addr}");
+    // Wake channel: wake listeners ask this thread to start yamabiko.
+    {
+        type WakeReq = (String, Instant, std::sync::mpsc::Sender<Result<(), String>>);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WakeReq>(64);
+        let cb: crate::cores::WakeCallback = std::sync::Arc::new(move |node_id: &str| {
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            tx.try_send((node_id.to_string(), Instant::now(), rtx))
+                .map_err(|_| "唤醒队列已满".to_string())?;
+            rrx.recv_timeout(Duration::from_secs(20))
+                .map_err(|_| "唤醒超时".to_string())?
+        });
+        *app.cores.lock().unwrap().wake_cb.lock().unwrap() = Some(cb);
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                // Coalesce queued requests per node: one bad node must
+                // not make every queued connection retry spawn+wait,
+                // and requests the client already gave up on (>20s)
+                // are dropped instead of waking nodes later.
+                let mut batch = vec![first];
+                while let Ok(req) = rx.try_recv() { batch.push(req); }
+                let mut by_node: HashMap<String, Vec<std::sync::mpsc::Sender<Result<(), String>>>> =
+                    HashMap::new();
+                for (node_id, at, reply) in batch {
+                    if at.elapsed() > Duration::from_secs(20) {
+                        let _ = reply.send(Err("唤醒请求已过期".into()));
+                    } else { by_node.entry(node_id).or_default().push(reply); }
+                }
+                for (node_id, replies) in by_node {
+                    // Snapshot under the cores lock so a concurrent
+                    // panel reload cannot be rolled back by stale state.
+                    let mut cores = app2.cores.lock().unwrap();
+                    let state = app2.store.snapshot();
+                    let r = cores.ensure_yamabiko(&state, &node_id);
+                    drop(cores);
+                    for reply in replies { let _ = reply.send(r.clone()); }
+                }
+            }
+        });
+    }
     // Core watchdog: restart crashed cores (backoff is the 5s tick itself).
     {
         let app = app.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let state = app.store.snapshot();
-            if state.settings.auto_start_cores {
-                let mut cores = app.cores.lock().unwrap();
-                if !cores.concord.running() {
-                    let _ = cores.start_all(&state);
+        std::thread::spawn(move || {
+            let mut tick: u64 = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                tick += 1;
+                let state = app.store.snapshot();
+                if state.settings.auto_start_cores {
+                    let mut cores = app.cores.lock().unwrap();
+                    // An explicit panel stop must stay stopped; only
+                    // crashed cores are resurrected.
+                    if !cores.is_stopped() && !cores.concord.running() {
+                        let _ = cores.start_all(&state);
+                    }
+                }
+                // Adaptive paths every 10s: per-node connections/bytes
+                // from Concord /connections (chains carry the node name).
+                if tick % 2 == 0 && !app.cores.lock().unwrap().is_stopped()
+                    && state.tsubasa_nodes.iter().any(|n| n.enabled) {
+                    let (ctrl, secret) = effective_controller(&state);
+                    let conns = http_get_json(&ctrl, "/connections", secret.as_deref())
+                        .unwrap_or(Value::Null);
+                    let mut samples: HashMap<String, NodeSample> = HashMap::new();
+                    if let Some(list) = conns.get("connections").and_then(|v| v.as_array()) {
+                        for c in list {
+                            let bytes = c.get("upload").and_then(|v| v.as_u64()).unwrap_or(0)
+                                + c.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if let Some(chains) = c.get("chains").and_then(|v| v.as_array()) {
+                                let mut seen = std::collections::HashSet::new();
+                                for name in chains.iter().filter_map(|v| v.as_str())
+                                    .filter(|n| seen.insert(*n)) {
+                                    if let Some(node) = state.tsubasa_nodes.iter()
+                                        .find(|n| n.name == name) {
+                                        let e = samples.entry(node.id.clone()).or_default();
+                                        e.connections += 1;
+                                        e.total_bytes += bytes;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut cores = app.cores.lock().unwrap();
+                    let state = app.store.snapshot();
+                    cores.adaptive_tick(&state, &samples);
                 }
             }
         });
@@ -263,8 +339,16 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
         let pw = body["password"].as_str().unwrap_or("");
         if pw.len() < 10 { return Response::err(400, "管理员密码至少 10 位"); }
         let hash = crate::auth::hash_password(pw);
-        return match app.store.update(|s| { s.admin_password_hash = hash; Ok(()) }) {
+        // Recheck inside the write lock: two concurrent setups must not
+        // both succeed (second would silently replace the password).
+        return match app.store.update(|s| {
+            if !s.admin_password_hash.is_empty() {
+                return Err("已完成初始化".into());
+            }
+            s.admin_password_hash = hash; Ok(())
+        }) {
             Ok(_) => Response::ok(json!({"ok": true})),
+            Err(e) if e == "已完成初始化" => Response::err(409, &e),
             Err(e) => Response::err(500, &e),
         };
     }
@@ -345,6 +429,30 @@ fn effective_controller(state: &AppState) -> (String, Option<String>) {
     (state.settings.controller_dial_addr(), Some(state.concord_secret.clone()))
 }
 
+fn normalize_groups(groups: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    groups.retain(|g| {
+        let g = g.trim().to_string();
+        !g.is_empty() && seen.insert(g)
+    });
+    for g in groups.iter_mut() { *g = g.trim().to_string(); }
+    groups.truncate(64);
+}
+
+fn rename_member(s: &mut AppState, old: &str, new: &str) {
+    if old == new { return; }
+    for g in &mut s.groups {
+        for m in &mut g.members { if m == old { *m = new.to_string(); } }
+        if g.selected.as_deref() == Some(old) { g.selected = Some(new.to_string()); }
+    }
+}
+fn remove_member(s: &mut AppState, name: &str) {
+    for g in &mut s.groups {
+        g.members.retain(|m| m != name);
+        if g.selected.as_deref() == Some(name) { g.selected = None; }
+    }
+}
+
 type ApiResult = Result<Value, (u16, String)>;
 fn bad(msg: impl Into<String>) -> (u16, String) { (400, msg.into()) }
 fn not_found(msg: impl Into<String>) -> (u16, String) { (404, msg.into()) }
@@ -362,6 +470,8 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             if let Some(o) = v.as_object_mut() {
                 o.remove("adminPasswordHash"); o.remove("viewerPasswordHash");
                 o.remove("concordSecret");
+                o.insert("injectWarnings".into(),
+                    json!(crate::profile::inject_warnings(state)));
                 // Profile YAML can contain subscription URLs/node passwords:
                 // /state carries summaries only; content via GET /profiles/:id.
                 if let Some(profiles) = o.get_mut("profiles").and_then(|x| x.as_array_mut()) {
@@ -441,6 +551,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
         ("POST", ["tsubasa", "nodes"]) => {
             let mut node: TsubasaNode = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
+            normalize_groups(&mut node.inject_groups);
             if node.id.is_empty() { node.id = new_id("tsu"); }
             // Validate by round-tripping through the link parser when possible.
             if !node.server.is_empty() {
@@ -455,17 +566,27 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
         ("PUT", ["tsubasa", "nodes", id]) => {
             let mut node: TsubasaNode = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
+            normalize_groups(&mut node.inject_groups);
             app.store.update(|s| {
                 let slot = s.tsubasa_nodes.iter_mut().find(|n| n.id == *id)
                     .ok_or_else(|| "节点不存在".to_string())?;
                 if node.password == "••••••••" { node.password = slot.password.clone(); }
-                node.id = id.to_string(); *slot = node; Ok(())
+                let old_name = slot.name.clone();
+                node.id = id.to_string(); *slot = node;
+                rename_member(s, &old_name, &s.tsubasa_nodes.iter()
+                    .find(|n| n.id == *id).unwrap().name.clone());
+                Ok(())
             }).map_err(bad)?;
             let _ = app.reload_cores();
             Ok(json!({"ok": true}))
         }
         ("DELETE", ["tsubasa", "nodes", id]) => {
-            app.store.update(|s| { s.tsubasa_nodes.retain(|n| n.id != *id); Ok(()) }).map_err(bad)?;
+            app.store.update(|s| {
+                if let Some(n) = s.tsubasa_nodes.iter().find(|n| n.id == *id) {
+                    let name = n.name.clone(); remove_member(s, &name);
+                }
+                s.tsubasa_nodes.retain(|n| n.id != *id); Ok(())
+            }).map_err(bad)?;
             let _ = app.reload_cores();
             Ok(json!({"ok": true}))
         }
@@ -490,13 +611,22 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             app.store.update(|s| {
                 let slot = s.proxy_nodes.iter_mut().find(|n| n.id == *id)
                     .ok_or_else(|| "节点不存在".to_string())?;
-                node.id = id.to_string(); *slot = node; Ok(())
+                let old_name = slot.name.clone();
+                node.id = id.to_string(); *slot = node;
+                rename_member(s, &old_name, &s.proxy_nodes.iter()
+                    .find(|n| n.id == *id).unwrap().name.clone());
+                Ok(())
             }).map_err(bad)?;
             let _ = app.reload_cores();
             Ok(json!({"ok": true}))
         }
         ("DELETE", ["proxy", "nodes", id]) => {
-            app.store.update(|s| { s.proxy_nodes.retain(|n| n.id != *id); Ok(()) }).map_err(bad)?;
+            app.store.update(|s| {
+                if let Some(n) = s.proxy_nodes.iter().find(|n| n.id == *id) {
+                    let name = n.name.clone(); remove_member(s, &name);
+                }
+                s.proxy_nodes.retain(|n| n.id != *id); Ok(())
+            }).map_err(bad)?;
             let _ = app.reload_cores();
             Ok(json!({"ok": true}))
         }
@@ -541,8 +671,30 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 let nodes = parse_tsubasa_subscription(&text).map_err(bad)?;
                 let count = nodes.len();
                 app.store.update(|s| {
-                    s.tsubasa_nodes.retain(|n| n.source != sub.id);
+                    // Refresh in place: nodes that survive keep id, name,
+                    // enabled, inject_groups and panel-edited advanced
+                    // (import dedupes by server/password/...); only
+                    // vanished subscription nodes are removed.
+                    let incoming_keys: std::collections::HashSet<String> =
+                        nodes.iter().map(|n| n.dedupe_key()).collect();
+                    let saved: std::collections::HashMap<String,
+                        (String, String, bool, Vec<String>, TsubasaAdvanced)> =
+                        s.tsubasa_nodes.iter().filter(|n| n.source == sub.id)
+                            .map(|n| (n.dedupe_key(), (n.id.clone(), n.name.clone(),
+                                n.enabled, n.inject_groups.clone(), n.advanced.clone())))
+                            .collect();
+                    s.tsubasa_nodes.retain(|n| n.source != sub.id
+                        || incoming_keys.contains(&n.dedupe_key()));
                     import_tsubasa_nodes(s, nodes, &sub.id);
+                    for n in s.tsubasa_nodes.iter_mut().filter(|n| n.source == sub.id) {
+                        if let Some((id, name, enabled, inject, adv)) =
+                            saved.get(&n.dedupe_key()) {
+                            n.id = id.clone(); n.name = name.clone();
+                            n.enabled = *enabled;
+                            n.inject_groups = inject.clone();
+                            n.advanced = adv.clone();
+                        }
+                    }
                     if let Some(slot) = s.subscriptions.iter_mut().find(|x| x.id == sub.id) {
                         slot.last_updated_unix = Some(now_unix()); slot.last_error = None;
                     }
@@ -577,6 +729,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
         ("POST", ["profiles"]) => {
             let mut profile: ProfileFile = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
+            normalize_groups(&mut profile.inject_groups);
             if profile.url.is_empty() && profile.content.is_empty() {
                 return Err(bad("请上传 YAML 内容或提供订阅 URL"));
             }
@@ -603,6 +756,8 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 .ok_or_else(|| not_found("YAML 配置文件不存在"))?;
             Ok(json!({"id": p.id, "name": p.name, "filename": p.filename,
                 "source": p.source, "url": p.url, "injectGroups": p.inject_groups,
+                "intervalSecs": p.interval_secs,
+                "lastUpdatedUnix": p.last_updated_unix, "lastError": p.last_error,
                 "content": p.content,
                 "summary": crate::profile::profile_summary(&p.content)
                     .unwrap_or_else(|e| json!({"error": e}))}))
@@ -610,6 +765,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
         ("PUT", ["profiles", id]) => {
             let mut profile: ProfileFile = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
+            normalize_groups(&mut profile.inject_groups);
             if !profile.content.is_empty() {
                 crate::profile::profile_summary(&profile.content).map_err(bad)?;
             }
@@ -678,13 +834,35 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             app.store.update(|s| {
                 let slot = s.groups.iter_mut().find(|n| n.id == *id)
                     .ok_or_else(|| "策略组不存在".to_string())?;
-                g.id = id.to_string(); *slot = g; Ok(())
+                let old_name = slot.name.clone();
+                g.id = id.to_string(); *slot = g;
+                let new_name = s.groups.iter().find(|n| n.id == *id)
+                    .unwrap().name.clone();
+                rename_member(s, &old_name, &new_name);
+                if old_name != new_name {
+                    for n in &mut s.tsubasa_nodes {
+                        for x in &mut n.inject_groups {
+                            if *x == old_name { *x = new_name.clone(); }
+                        }
+                    }
+                }
+                Ok(())
             }).map_err(bad)?;
             let _ = app.reload_cores();
             Ok(json!({"ok": true}))
         }
         ("DELETE", ["groups", id]) => {
-            app.store.update(|s| { s.groups.retain(|n| n.id != *id); Ok(()) }).map_err(bad)?;
+            app.store.update(|s| {
+                if let Some(g) = s.groups.iter().find(|n| n.id == *id) {
+                    let name = g.name.clone();
+                    s.groups.retain(|n| n.id != *id);
+                    remove_member(s, &name);
+                    for n in &mut s.tsubasa_nodes {
+                        n.inject_groups.retain(|x| x != &name);
+                    }
+                }
+                Ok(())
+            }).map_err(bad)?;
             let _ = app.reload_cores();
             Ok(json!({"ok": true}))
         }
@@ -719,8 +897,23 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 .map_err(|e| bad(e.to_string()))?;
             let controller_changed =
                 state.settings.concord_controller != settings.concord_controller;
+            // Adaptive-paths-only changes apply live (next watchdog tick);
+            // no core restart except an actual paths switch itself.
+            let mut normalized = settings.clone();
+            normalized.adaptive_paths = state.settings.adaptive_paths;
+            normalized.adaptive_idle_paths = state.settings.adaptive_idle_paths;
+            normalized.adaptive_busy_paths = state.settings.adaptive_busy_paths;
+            normalized.adaptive_idle_mins = state.settings.adaptive_idle_mins;
+            normalized.adaptive_busy_secs = state.settings.adaptive_busy_secs;
+            normalized.adaptive_busy_kbps = state.settings.adaptive_busy_kbps;
+            normalized.adaptive_busy_conns = state.settings.adaptive_busy_conns;
+            normalized.adaptive_cooldown_secs = state.settings.adaptive_cooldown_secs;
+            normalized.yamabiko_idle_sleep_mins = state.settings.yamabiko_idle_sleep_mins;
+            let adaptive_only = normalized == state.settings;
             app.store.update(|s| { s.settings = settings; Ok(()) }).map_err(bad)?;
-            if controller_changed {
+            if adaptive_only {
+                // take effect on next adaptive tick, nothing to restart
+            } else if controller_changed {
                 // Controller bind changes need a Concord restart to take effect.
                 let fresh = app.store.snapshot();
                 let _ = app.cores.lock().unwrap().restart_concord(&fresh);
@@ -739,6 +932,9 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 else { s.admin_password_hash = hash; }
                 Ok(())
             }).map_err(bad)?;
+            // Password change invalidates existing sessions of that role.
+            app.sessions.lock().unwrap()
+                .retain(|_, (role, _)| role != &which);
             Ok(json!({"ok": true}))
         }
         ("GET", ["backup"]) => Ok(json!({"backup": app.store.backup_json().map_err(bad)?})),
