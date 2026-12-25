@@ -28,6 +28,110 @@ function fmtRate(n) {
 }
 const fmtBytes = n => fmtRate(n).replace("/s", "");
 
+// ---- Dashboard card layout (order / width / hidden, localStorage) ----
+const DASH_KEY = "tsurouter.dashboardLayout.v1";
+const DASH_DEFAULT = { order: ["traffic", "core", "tsubasa", "paths", "import"],
+  widths: { traffic: 2, paths: 2 }, hidden: [] };
+let dashLayout = loadDashLayout();
+let dashEditing = false;
+function loadDashLayout() {
+  try {
+    const v = JSON.parse(localStorage.getItem(DASH_KEY) || "null");
+    if (v && Array.isArray(v.order)) return { order: v.order,
+      widths: v.widths || {}, hidden: Array.isArray(v.hidden) ? v.hidden : [] };
+  } catch {}
+  return JSON.parse(JSON.stringify(DASH_DEFAULT));
+}
+function saveDashLayout() {
+  const grid = $("#dashboard-grid"); if (!grid) return;
+  dashLayout.order = [...grid.querySelectorAll("[data-card]")].map(c => c.dataset.card);
+  try { localStorage.setItem(DASH_KEY, JSON.stringify(dashLayout)); } catch {}
+}
+function applyDashLayout() {
+  const grid = $("#dashboard-grid"); if (!grid) return;
+  const cards = [...grid.querySelectorAll("[data-card]")];
+  const byId = Object.fromEntries(cards.map(c => [c.dataset.card, c]));
+  const ordered = [...dashLayout.order.filter(id => byId[id]),
+    ...cards.map(c => c.dataset.card).filter(id => !dashLayout.order.includes(id))];
+  ordered.forEach(id => grid.appendChild(byId[id]));
+  cards.forEach(c => {
+    const w = Math.min(3, Math.max(1, Number(dashLayout.widths[c.dataset.card]) || 1));
+    c.classList.remove("w1", "w2", "w3"); c.classList.add("w" + w);
+    c.classList.toggle("card-hidden", dashLayout.hidden.includes(c.dataset.card));
+    const sel = c.querySelector(".dash-width"); if (sel) sel.value = String(w);
+    const hideBtn = c.querySelector(".dash-hide");
+    if (hideBtn) hideBtn.textContent = dashLayout.hidden.includes(c.dataset.card) ? "显示" : "隐藏";
+  });
+}
+function moveCard(card, dir) {
+  const sib = dir < 0 ? card.previousElementSibling : card.nextElementSibling;
+  if (!sib || !sib.dataset.card) return;
+  dir < 0 ? card.parentNode.insertBefore(card, sib)
+          : card.parentNode.insertBefore(sib, card);
+  saveDashLayout();
+}
+function initDashboardLayout() {
+  const grid = $("#dashboard-grid"); if (!grid) return;
+  grid.querySelectorAll("[data-card]").forEach(card => {
+    const bar = document.createElement("div");
+    bar.className = "dash-card-bar";
+    bar.innerHTML = `<span class="dash-handle" draggable="true" title="拖动排序">⠿</span>
+      <span class="dash-card-name">${esc(card.dataset.title || card.dataset.card)}</span>
+      <button class="dash-up" title="上移">↑</button>
+      <button class="dash-down" title="下移">↓</button>
+      <select class="dash-width" title="宽度">
+        <option value="1">S</option><option value="2">M</option><option value="3">L</option>
+      </select>
+      <button class="dash-hide">隐藏</button>`;
+    card.prepend(bar);
+    bar.querySelector(".dash-up").onclick = () => moveCard(card, -1);
+    bar.querySelector(".dash-down").onclick = () => moveCard(card, 1);
+    bar.querySelector(".dash-width").onchange = e => {
+      dashLayout.widths[card.dataset.card] = Number(e.target.value);
+      applyDashLayout(); saveDashLayout();
+    };
+    bar.querySelector(".dash-hide").onclick = () => {
+      const id = card.dataset.card;
+      dashLayout.hidden = dashLayout.hidden.includes(id)
+        ? dashLayout.hidden.filter(x => x !== id) : [...dashLayout.hidden, id];
+      applyDashLayout(); saveDashLayout();
+    };
+    const handle = bar.querySelector(".dash-handle");
+    handle.addEventListener("dragstart", e => {
+      card.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", card.dataset.card);
+    });
+    handle.addEventListener("dragend", () => {
+      card.classList.remove("dragging"); saveDashLayout();
+    });
+    card.addEventListener("dragover", e => {
+      if (!dashEditing) return;
+      const drag = grid.querySelector(".dragging");
+      if (!drag || drag === card) return;
+      e.preventDefault();
+      const r = card.getBoundingClientRect();
+      const after = (e.clientY - r.top) > r.height / 2;
+      grid.insertBefore(drag, after ? card.nextSibling : card);
+    });
+  });
+  applyDashLayout();
+  $("#dash-edit").onclick = () => {
+    dashEditing = !dashEditing;
+    grid.classList.toggle("editing", dashEditing);
+    $("#dash-edit").textContent = dashEditing ? "完成编辑" : "编辑布局";
+    $("#dash-reset").classList.toggle("hidden", !dashEditing);
+    $("#dash-edit-hint").classList.toggle("hidden", !dashEditing);
+    if (!dashEditing) saveDashLayout();
+  };
+  $("#dash-reset").onclick = () => {
+    dashLayout = JSON.parse(JSON.stringify(DASH_DEFAULT));
+    try { localStorage.removeItem(DASH_KEY); } catch {}
+    applyDashLayout(); saveDashLayout(); toast("已恢复默认布局");
+  };
+}
+
+
 async function boot() {
   const health = await api("/api/v1/health");
   setupRequired = health.setupRequired;
@@ -123,36 +227,57 @@ function renderCores() {
       <td>${m.recovered ?? "—"}</td>
       <td>${m.btlbw_mbps != null ? Number(m.btlbw_mbps).toFixed(1) + " Mbps" : "—"}</td>
       <td>${n.adaptivePaths ? `${n.adaptivePaths.currentPaths}/${n.adaptivePaths.configuredPaths}` +
-        (n.adaptivePaths.enabled && n.adaptivePaths.currentPaths !== n.adaptivePaths.configuredPaths
-          ? ` <span class="muted">${esc(n.adaptivePaths.reason || "")}</span>` : "") : "—"}</td></tr>`;
+        (n.adaptivePaths.reason
+          ? ` <span class="muted">${esc(n.adaptivePaths.reason)}</span>` : "") : "—"}</td></tr>`;
   }).join("");
   $("#tsubasa-detail").innerHTML = rows
     ? `<table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th><th>paths 当前/配置</th></tr>${rows}</table>`
     : `<p class="muted">还没有 tsubasa 节点，导入一条 tsubasa:// 链接试试。</p>`;
   const pct = v => v == null ? "—" : (Number(v) * 100).toFixed(2) + "%";
-  const pathRows = (cores.tsubasa || []).flatMap(n => {
+  const lossCls = v => v == null ? "" : v >= 0.05 ? "bad" : v >= 0.01 ? "warn" : "good";
+  const es = cores.effectiveSettings || state?.settings || {};
+  const chips = [
+    `自适应 ${es.adaptivePaths === false ? "关" : "开"}`,
+    `空闲 ${es.adaptiveIdlePaths ?? 1} 条 · ${es.adaptiveIdleMins ?? 5} 分钟降`,
+    `忙时 ${es.adaptiveBusyPaths ? es.adaptiveBusyPaths + " 条" : "节点配置"} · ≥${es.adaptiveBusyKbps ?? 256} KiB/s 或 ≥${es.adaptiveBusyConns ?? 4} 连接 · ${es.adaptiveBusySecs ?? 30} 秒升`,
+    `冷却 ${es.adaptiveCooldownSecs ?? 120} 秒`,
+    `回收 ${es.yamabikoIdleSleepMins ? es.yamabikoIdleSleepMins + " 分钟" : "关"}`,
+  ].map(t => `<span class="chip">${esc(t)}</span>`).join("");
+  const fmtNum = v => v == null ? "—" : Number(v).toLocaleString("en-US");
+  const nodeBlocks = (cores.tsubasa || []).map(n => {
     const ap = n.adaptivePaths || {};
-    if (n.sleeping) return [`<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
-      <td colspan="6" class="muted">睡眠中（有流量自动唤醒）· 配置 ${ap.configuredPaths ?? "—"} 条</td></tr>`];
-    if (!n.process?.running) return [`<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
-      <td colspan="6" class="muted">未运行</td></tr>`];
+    const running = !n.sleeping && n.process?.running;
+    const count = (n.pathsDetail || []).length || ap.currentPaths || "—";
+    const head = `<div class="path-node-head">
+      <span class="dot ${n.sleeping ? "sleep" : running ? "on" : "off"}"></span>
+      <span class="path-node-name">${esc(n.name)}</span>
+      ${running ? `<span class="path-count">${count} / ${ap.configuredPaths ?? "—"} 条</span>` : ""}
+      <span class="path-node-sub">${n.sleeping ? "睡眠中 · 有流量自动唤醒" : running
+        ? esc(ap.reason || "") : "未运行"}</span></div>`;
+    if (!running) return `<section class="path-node">${head}</section>`;
     const list = n.pathsDetail || [];
-    if (!list.length) return [`<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
-      <td colspan="6" class="muted">运行中，等待 paths 数据…</td></tr>`];
-    return list.map((p, i) => {
-      const state = p.dead ? "已失效" : p.active ? "使用中" : "备用/探测";
-      const dir = p.activeIn ? " · 回程使用" : "";
-      return `<tr><td>${i === 0 ? `<span class="badge tsu">tsubasa</span> ${esc(n.name)}` : ""}</td>
-        <td>path ${esc(p.id ?? i)}</td><td>${state}${dir}</td>
-        <td>${p.rttMs != null ? Number(p.rttMs).toFixed(0) + " ms" : "—"}</td>
-        <td>${pct(p.loss)} / ${pct(p.lossIn)}</td>
-        <td>${p.sent ?? "—"} / ${p.received ?? "—"}</td>
-        <td class="muted">${i === 0 ? `${list.length} 条 · 配置 ${ap.configuredPaths ?? "—"}${ap.reason ? " · " + esc(ap.reason) : ""}` : ""}</td></tr>`;
-    });
+    if (!list.length) return `<section class="path-node">${head}<p class="muted path-empty">等待 paths 数据…</p></section>`;
+    const rows = list.map((p, i) => {
+      const st = p.dead ? ["已失效", "dead"] : p.active ? ["使用中", "active"] : ["备用探测", "standby"];
+      return `<div class="path-row ${st[1]}">
+        <span class="path-id">#${esc(p.id ?? i)}</span>
+        <span class="path-state"><span class="pill ${st[1]}">${st[0]}</span>${p.activeIn ? `<span class="pill inbound">回程</span>` : ""}</span>
+        <span class="path-num">${p.rttMs != null ? Number(p.rttMs).toFixed(0) + " ms" : "—"}</span>
+        <span class="path-num path-loss ${lossCls(Math.max(p.loss ?? 0, p.lossIn ?? 0))}">↓ ${pct(p.lossIn)}&ensp;↑ ${pct(p.loss)}</span>
+        <span class="path-num path-pkts">${fmtNum(p.sent)} / ${fmtNum(p.received)}</span>
+      </div>`;
+    }).join("");
+    return `<section class="path-node">${head}
+      <div class="path-table">
+        <div class="path-row path-colhead"><span>Path</span><span>状态</span>
+          <span class="path-num">RTT</span><span class="path-num">丢包 ↓/↑</span>
+          <span class="path-num">包 发/收</span></div>
+        ${rows}
+      </div></section>`;
   }).join("");
-  $("#paths-detail").innerHTML = pathRows
-    ? `<table><tr><th>节点</th><th>路径</th><th>状态</th><th>RTT</th><th>丢包 出/入</th><th>包 发/收</th><th></th></tr>${pathRows}</table>`
-    : `<p class="muted">还没有 tsubasa 节点。</p>`;
+  $("#paths-detail").innerHTML =
+    `<div class="paths-settings"><span class="paths-settings-label">生效设置</span><div class="chips">${chips}</div></div>` +
+    (nodeBlocks || `<p class="muted">还没有 tsubasa 节点。</p>`);
 }
 function renderConnections() {
   if (!metrics) return;
@@ -679,7 +804,7 @@ const saveSettings = async () => {
     adaptiveCooldownSecs: Number($("#set-adaptive-cooldown").value),
     yamabikoIdleSleepMins: Number($("#set-idle-sleep").value) };
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
-    toast("设置已保存"); refreshState(); } catch (e) { toast(e.message); }
+    toast("设置已保存"); await refreshState(); refreshMetrics(); } catch (e) { toast(e.message); }
 };
 $("#save-settings").onclick = saveSettings;
 $("#save-tsubasa-settings").onclick = saveSettings;
@@ -731,4 +856,5 @@ $("#show-yaml").onclick = async () => {
   const r = await api("/api/v1/config/concord.yaml");
   const el = $("#yaml"); el.classList.remove("hidden"); el.textContent = r.yaml;
 };
+initDashboardLayout();
 boot().catch(e => { $("#login").classList.remove("hidden"); $("#login-error").textContent = e.message; });
