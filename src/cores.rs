@@ -123,6 +123,7 @@ pub struct AdaptivePaths {
     pub reason: String,
     low_since: Option<Instant>,
     high_since: Option<Instant>,
+    defer_since: Option<Instant>,
     last_switch: Option<Instant>,
     pub rate_bps: u64,
     pub connections: usize,
@@ -143,20 +144,47 @@ impl Default for AdaptiveCfg {
     fn default() -> Self { Self { idle_paths: 1, busy_paths: 4, idle_secs: 300,
         busy_secs: 30, busy_bps: 256 * 1024, busy_conns: 4, cooldown_secs: 120 } }
 }
+/// Graduated path target by connection/rate tiers relative to the
+/// busy thresholds. Fractions of configured paths: >=busy -> full,
+/// >=2/3 busy -> ceil(2/3), >=1/3 busy -> ceil(1/3), below -> idle.
+/// E.g. paths=6, busy_conns=15: 15+->6, 10-14->4, 5-9->2, <5->idle.
+/// Connection tiers only count with meaningful rate (>=32 KiB/s):
+/// persistent idle/probe conns alone target idle. Rate tiers use
+/// fractions of busy_bps; any meaningful rate floors at the 1/3 tier.
+pub fn desired_paths(cfg: &AdaptiveCfg, rate_bps: u64, connections: usize) -> u8 {
+    if rate_bps < ADAPTIVE_LOW_BPS { return cfg.idle_paths; }
+    let frac = |num: u32, den: u32| -> u8 {
+        ((cfg.busy_paths as u32 * num).div_ceil(den) as u8).max(cfg.idle_paths)
+    };
+    let conn_tier = if connections >= cfg.busy_conns { cfg.busy_paths }
+        else if connections * 3 >= cfg.busy_conns * 2 { frac(2, 3) }
+        else if connections * 3 >= cfg.busy_conns { frac(1, 3) }
+        else { cfg.idle_paths };
+    let rate_tier = if rate_bps >= cfg.busy_bps { cfg.busy_paths }
+        else if rate_bps * 3 >= cfg.busy_bps * 2 { frac(2, 3) }
+        else { frac(1, 3) };
+    conn_tier.max(rate_tier).min(cfg.busy_paths)
+}
 impl AdaptivePaths {
     pub fn new(configured: u8) -> Self {
         Self { configured, current: configured, reason: "配置值".into(),
-            low_since: None, high_since: None, last_switch: None,
+            low_since: None, high_since: None, defer_since: None, last_switch: None,
             rate_bps: 0, connections: 0 }
     }
     /// Returns Some(new_paths) when a switch is due.
     pub fn tick(&mut self, now: Instant, rate_bps: u64, connections: usize,
                 enabled: bool) -> Option<u8> {
         self.tick_cfg(now, rate_bps, connections, enabled,
-            &AdaptiveCfg { busy_paths: self.configured, ..Default::default() })
+            &AdaptiveCfg { busy_paths: self.configured, ..Default::default() }, false)
     }
+    /// `protected`: a just-started connection is in its first seconds;
+    /// defer the switch one tick rather than killing it before its
+    /// bytes show up in the rate sample. Persistent *idle* connections
+    /// do not protect: idle is judged by sustained byte rate, not by
+    /// connection presence (url-test probes and long-lived idle conns
+    /// otherwise block downgrade forever).
     pub fn tick_cfg(&mut self, now: Instant, rate_bps: u64, connections: usize,
-                enabled: bool, cfg: &AdaptiveCfg) -> Option<u8> {
+                enabled: bool, cfg: &AdaptiveCfg, protected: bool) -> Option<u8> {
         self.rate_bps = rate_bps; self.connections = connections;
         self.configured = cfg.busy_paths;
         if cfg.busy_paths <= cfg.idle_paths {
@@ -176,53 +204,67 @@ impl AdaptivePaths {
         let cooled = self.last_switch
             .map(|t| now.duration_since(t).as_secs() >= cfg.cooldown_secs)
             .unwrap_or(true);
-        // Idle paths raised above current (but below busy): follow it.
-        if self.current < cfg.idle_paths {
-            self.current = cfg.idle_paths;
-            self.low_since = None; self.high_since = None;
-            self.last_switch = Some(now);
-            self.reason = "空闲 paths 设置已提高".into();
-            return Some(self.current);
-        }
-        if self.current > cfg.idle_paths {
+        let desired = desired_paths(cfg, rate_bps, connections);
+        let sample = format!("采样 {} KiB/s · {} 连接 · 档位目标 {} 条",
+            rate_bps / 1024, connections, desired);
+        if desired > self.current {
+            // Step up fast: busy_secs sustained, cooldown does not
+            // block (slow step-down provides the hysteresis).
+            self.low_since = None; self.defer_since = None;
+            let since = *self.high_since.get_or_insert(now);
+            let elapsed = now.duration_since(since).as_secs();
+            self.reason = format!("{sample}，持续 {}/{} 秒后升档", elapsed, cfg.busy_secs);
+            if elapsed >= cfg.busy_secs {
+                self.current = desired; self.high_since = None;
+                self.last_switch = Some(now);
+                self.reason = format!("升档到 {} 条（{sample}）", desired);
+                return Some(self.current);
+            }
+        } else if desired < self.current {
+            // Step down slow: target below current sustained for
+            // idle_secs + cooldown; fresh-conn guard defers <=60s.
             self.high_since = None;
-            // Never downgrade under active connections.
-            if connections == 0 && rate_bps < ADAPTIVE_LOW_BPS {
-                let since = *self.low_since.get_or_insert(now);
-                if cooled && now.duration_since(since).as_secs() >= cfg.idle_secs {
-                    self.current = cfg.idle_paths; self.low_since = None; self.high_since = None;
-                    self.last_switch = Some(now);
-                    self.reason = format!("空闲/低流量 {} 分钟，合并路径", cfg.idle_secs / 60);
-                    return Some(self.current);
-                }
-            } else { self.low_since = None; }
+            let since = *self.low_since.get_or_insert(now);
+            let elapsed = now.duration_since(since).as_secs();
+            self.reason = format!("{sample}，已低档 {}/{} 秒后降档", elapsed, cfg.idle_secs);
+            let defer_expired = self.defer_since
+                .map(|t| now.duration_since(t).as_secs() >= 60).unwrap_or(false);
+            if cooled && elapsed >= cfg.idle_secs && protected && !defer_expired {
+                self.defer_since.get_or_insert(now);
+            }
+            if cooled && elapsed >= cfg.idle_secs && (!protected || defer_expired) {
+                self.current = desired; self.low_since = None; self.defer_since = None;
+                self.last_switch = Some(now);
+                self.reason = format!("降档到 {} 条（{sample}）", desired);
+                return Some(self.current);
+            }
         } else {
-            self.low_since = None;
-            if rate_bps >= cfg.busy_bps || connections >= cfg.busy_conns {
-                let since = *self.high_since.get_or_insert(now);
-                if cooled && now.duration_since(since).as_secs() >= cfg.busy_secs {
-                    self.current = self.configured; self.high_since = None; self.low_since = None;
-                    self.last_switch = Some(now);
-                    self.reason = "流量/连接持续上升，恢复多路径".into();
-                    return Some(self.current);
-                }
-            } else { self.high_since = None; }
+            self.low_since = None; self.high_since = None; self.defer_since = None;
+            self.reason = format!("{sample}，保持 {} 条", self.current);
         }
         None
     }
     pub fn reset_timers(&mut self) {
-        self.low_since = None; self.high_since = None;
-    }
-    pub fn note_activity(&mut self, at: Instant) {
-        if self.low_since.map(|t| t < at).unwrap_or(true) {
-            self.low_since = Some(at);
-        }
+        self.low_since = None; self.high_since = None; self.defer_since = None;
     }
     pub fn status_json(&self, enabled: bool) -> Value {
         json!({"enabled": enabled, "configuredPaths": self.configured,
             "currentPaths": self.current, "reason": self.reason,
             "rateBps": self.rate_bps, "connections": self.connections})
     }
+}
+
+/// Idle-reclaim due? Judged by sustained low byte rate since
+/// `low_since`, like adaptive downgrade: probes and persistent idle
+/// connections do not postpone sleep. `protected` (just-started
+/// connection) defers one tick so fresh traffic can register.
+pub fn sleep_due(low_since: Option<Instant>, now: Instant, sleep_secs: u64,
+                 rate_bps: u64, protected: bool) -> bool {
+    rate_bps < ADAPTIVE_LOW_BPS
+        && low_since.map(|t| {
+            let elapsed = now.duration_since(t).as_secs();
+            elapsed >= sleep_secs && (!protected || elapsed >= sleep_secs + 60)
+        }).unwrap_or(false)
 }
 
 /// One traffic sample for a node (from Concord /connections chains).
@@ -245,6 +287,8 @@ pub struct WakeListener {
     pub last_activity: Arc<Mutex<Instant>>,
     pub active_conns: Arc<AtomicUsize>,
     pub total_bytes: Arc<AtomicU64>,
+    /// Start instant of each live relayed connection (fresh-conn guard).
+    pub conn_starts: Arc<Mutex<Vec<Instant>>>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 const WAKE_MAX_CONNS: usize = 1024;
@@ -258,10 +302,11 @@ impl WakeListener {
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let total_bytes = Arc::new(AtomicU64::new(0));
+        let conn_starts: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
         let mut handles = Vec::new();
         {
-            let (stop, last, active, bytes) = (stop.clone(), last_activity.clone(),
-                active_conns.clone(), total_bytes.clone());
+            let (stop, last, active, bytes, starts) = (stop.clone(), last_activity.clone(),
+                active_conns.clone(), total_bytes.clone(), conn_starts.clone());
             let (node_id, wake) = (node_id.clone(), wake.clone());
             handles.push(std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -271,14 +316,23 @@ impl WakeListener {
                                 active.fetch_sub(1, Ordering::Relaxed);
                                 drop(stream); continue;
                             }
-                            let (node_id, wake, last, active, bytes, stop) =
+                            let (node_id, wake, last, active, bytes, stop, starts) =
                                 (node_id.clone(), wake.clone(), last.clone(),
-                                 active.clone(), bytes.clone(), stop.clone());
+                                 active.clone(), bytes.clone(), stop.clone(), starts.clone());
                             std::thread::spawn(move || {
                                 *last.lock().unwrap() = Instant::now();
+                                let started = Instant::now();
+                                starts.lock().unwrap().push(started);
                                 let _ = handle_wake_conn(stream, &node_id, internal_port,
                                                          &wake, &stop, &last, &bytes);
                                 *last.lock().unwrap() = Instant::now();
+                                // Remove own start, not pop(): connections
+                                // finish out of order, pop would drop a
+                                // fresher connection's guard entry.
+                                let mut v = starts.lock().unwrap();
+                                if let Some(i) = v.iter().position(|t| *t == started) {
+                                    v.remove(i);
+                                }
                                 active.fetch_sub(1, Ordering::Relaxed);
                             });
                         }
@@ -318,7 +372,7 @@ impl WakeListener {
                 }
             }));
         }
-        Ok(Self { port, internal_port, stop, last_activity, active_conns, total_bytes, handles })
+        Ok(Self { port, internal_port, stop, last_activity, active_conns, total_bytes, conn_starts, handles })
     }
     /// Stop and join so the port is actually free before a rebind
     /// (node disable/re-enable or port reshuffle on reload).
@@ -461,6 +515,7 @@ fn finish_wake(mut client: TcpStream, node_id: &str, internal_port: u16,
                         Ok((n, from)) => {
                             *last.lock().unwrap() = Instant::now();
                             if from == target {
+                                bytes.fetch_add(n as u64, Ordering::Relaxed);
                                 if let Some(c) = *client_addr.lock().unwrap() {
                                     let _ = relay.send_to(&buf[..n], c);
                                 }
@@ -515,17 +570,17 @@ fn splice(client: TcpStream, up: TcpStream, last: &Arc<Mutex<Instant>>,
                             up.try_clone().map_err(|e| e.to_string())?);
     let (last2, bytes2, stop2) = (last.clone(), bytes.clone(), stop.clone());
     let t = std::thread::spawn(move || {
-        copy_touch(&mut c1, &mut u1, &last2, &bytes2, &stop2, true);
+        copy_touch(&mut c1, &mut u1, &last2, &bytes2, &stop2);
         let _ = u1.shutdown(std::net::Shutdown::Write);
     });
     let (mut c2, mut u2) = (client, up);
-    copy_touch(&mut u2, &mut c2, last, bytes, stop, false);
+    copy_touch(&mut u2, &mut c2, last, bytes, stop);
     let _ = c2.shutdown(std::net::Shutdown::Write);
     let _ = t.join();
     Ok(())
 }
 fn copy_touch(from: &mut TcpStream, to: &mut TcpStream, last: &Arc<Mutex<Instant>>,
-              bytes: &Arc<AtomicU64>, stop: &Arc<AtomicBool>, count: bool) {
+              bytes: &Arc<AtomicU64>, stop: &Arc<AtomicBool>) {
     use std::io::Read as _;
     let mut buf = vec![0u8; 32768];
     while !stop.load(Ordering::Relaxed) {
@@ -533,9 +588,9 @@ fn copy_touch(from: &mut TcpStream, to: &mut TcpStream, last: &Arc<Mutex<Instant
             Ok(0) => break,
             Ok(n) => {
                 *last.lock().unwrap() = Instant::now();
-                // Count one direction only: busy threshold is KiB/s
-                // of traffic, not sum of both directions.
-                if count { bytes.fetch_add(n as u64, Ordering::Relaxed); }
+                // Both directions: download-heavy traffic must count
+                // as activity (rate thresholds are total KiB/s).
+                bytes.fetch_add(n as u64, Ordering::Relaxed);
                 if to.write_all(&buf[..n]).is_err() { break; }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -814,7 +869,7 @@ impl CoreManager {
             };
             if let Some(ad) = self.adaptive.get_mut(node_id) {
                 ad.current = configured;
-                ad.low_since = None; ad.high_since = None;
+                ad.low_since = None; ad.high_since = None; ad.defer_since = None;
             }
         }
         self.render_yamabiko_configs(state)?;
@@ -885,8 +940,35 @@ impl CoreManager {
             let sleep_mins = state.settings.yamabiko_idle_sleep_mins;
             let wake_active = self.wake_listeners.get(&ep.node_id)
                 .map(|w| w.active_conns.load(Ordering::Relaxed)).unwrap_or(0);
-            let last_act = self.wake_listeners.get(&ep.node_id)
-                .map(|w| *w.last_activity.lock().unwrap());
+            // Rate from the wake listener's byte counter (both
+            // directions): Concord /connections totals shrink as
+            // connections close, which made delta rates stick at 0.
+            // Busy-conns sample口径: Concord /connections chains
+            // containing this node name, max wake-listener live conns.
+            let wake_bytes = self.wake_listeners.get(&ep.node_id)
+                .map(|w| w.total_bytes.load(Ordering::Relaxed)).unwrap_or(0);
+            let rate = match self.adaptive_prev.get(&ep.node_id) {
+                Some((prev_bytes, prev_t)) => {
+                    let dt = now.duration_since(*prev_t).as_secs_f64().max(0.001);
+                    (wake_bytes.saturating_sub(*prev_bytes) as f64 / dt) as u64
+                }
+                None => 0,
+            };
+            self.adaptive_prev.insert(ep.node_id.clone(), (wake_bytes, now));
+            let connections = sample.connections.max(wake_active);
+            // Fresh-connection guard: a conn started <20s ago may not
+            // have registered bytes yet; defer switch/sleep one tick.
+            // Persistent idle conns and probes do NOT protect.
+            let protected = self.wake_listeners.get(&ep.node_id)
+                .map(|w| w.conn_starts.lock().unwrap().iter()
+                    .any(|t| now.duration_since(*t).as_secs() < 20))
+                .unwrap_or(false);
+            // Sustained-low-rate clock for idle reclaim.
+            if rate >= ADAPTIVE_LOW_BPS {
+                self.idle_since.remove(&ep.node_id);
+            } else {
+                self.idle_since.entry(ep.node_id.clone()).or_insert(now);
+            }
             if sleep_mins == 0 && self.sleeping.contains(&ep.node_id) {
                 let _ = self.ensure_yamabiko(state, &ep.node_id);
             }
@@ -896,23 +978,20 @@ impl CoreManager {
                     self.sleeping.remove(&ep.node_id);
                 } else { continue; }
             }
-            if sleep_mins > 0 && sample.connections == 0 && wake_active == 0
-                && last_act.map(|t| now.duration_since(t).as_secs()
-                                >= sleep_mins as u64 * 60).unwrap_or(false) {
-                // Recheck at stop time: a connection may have arrived
-                // after the sample above (check-then-stop race).
-                let active_now = self.wake_listeners.get(&ep.node_id)
-                    .map(|w| w.active_conns.load(Ordering::Relaxed)).unwrap_or(0);
-                if active_now > 0 { continue; }
+            if sleep_mins > 0 && sleep_due(
+                self.idle_since.get(&ep.node_id).copied(), now,
+                sleep_mins as u64 * 60, rate, protected) {
                 if let Some(proc) = self.yamabiko.get_mut(i) {
                     if proc.running() {
                         proc.stop();
                         proc.logs.push(format!(
-                            "[idle-reclaim] {} 空闲 {} 分钟，停止 yamabiko", ep.name, sleep_mins));
+                            "[idle-reclaim] {} 低流量 {} 分钟停止 yamabiko（采样 {} KiB/s · {} 连接）",
+                            ep.name, sleep_mins, rate / 1024, connections));
                         eprintln!("[idle-reclaim] {} sleep yamabiko", ep.name);
                     }
                 }
                 self.sleeping.insert(ep.node_id.clone());
+                self.idle_since.remove(&ep.node_id);
                 continue;
             }
             // paths only exists in UDP mode and is ignored by raw TOML;
@@ -927,28 +1006,8 @@ impl CoreManager {
             if ad.configured != configured && ad.current == ad.configured {
                 ad.current = configured; // follow edited busy paths
             }
-            // Rate from the wake listener's byte counter: Concord
-            // /connections totals shrink as connections close, which
-            // made delta-based rates stick at zero.
-            let wake_bytes = self.wake_listeners.get(&ep.node_id)
-                .map(|w| w.total_bytes.load(Ordering::Relaxed)).unwrap_or(0);
-            let rate = match self.adaptive_prev.get(&ep.node_id) {
-                Some((prev_bytes, prev_t)) => {
-                    let dt = now.duration_since(*prev_t).as_secs_f64().max(0.001);
-                    (wake_bytes.saturating_sub(*prev_bytes) as f64 / dt) as u64
-                }
-                None => 0,
-            };
-            self.adaptive_prev.insert(ep.node_id.clone(), (wake_bytes, now));
-            // Wake connections count too: if Concord /connections is
-            // unreachable, sample is empty but traffic may be live.
-            let connections = sample.connections.max(wake_active);
-            // Brief traffic between ticks (wake + one request) must
-            // restart the idle clock, not inherit a stale low_since
-            // from before sleep/wake.
-            if let Some(t) = last_act { ad.note_activity(t); }
             let switched = ad.tick_cfg(now, rate, connections,
-                                       state.settings.adaptive_paths, &cfg);
+                                       state.settings.adaptive_paths, &cfg, protected);
             // Also restart when current drifted from what is rendered
             // (busy-paths edited, idle-paths raised to busy, ...).
             let drifted = self.rendered_paths.get(&ep.node_id)
@@ -988,6 +1047,7 @@ impl CoreManager {
         self.adaptive_prev.retain(|id, _| live.contains(id.as_str()));
         self.rendered_paths.retain(|id, _| live.contains(id.as_str()));
         self.sleeping.retain(|id| live.contains(id.as_str()));
+        self.idle_since.retain(|id, _| live.contains(id.as_str()));
     }
     pub fn stop_all(&mut self) {
         self.stopped = true;
@@ -1035,8 +1095,12 @@ impl CoreManager {
                 "/", None, Duration::from_millis(700)).unwrap_or(Value::Null);
             let control = http_get_json_timeout(&format!("127.0.0.1:{}", ep.control_port),
                 "/status", None, Duration::from_millis(700)).unwrap_or(Value::Null);
-            let configured = state.tsubasa_nodes.iter().find(|n| n.id == ep.node_id)
+            let node_paths = state.tsubasa_nodes.iter().find(|n| n.id == ep.node_id)
                 .and_then(|n| n.advanced.paths).unwrap_or(4);
+            let configured = if state.settings.adaptive_paths
+                && state.settings.adaptive_busy_paths > 0 {
+                state.settings.adaptive_busy_paths
+            } else { node_paths };
             let adaptive = self.adaptive.get(&ep.node_id)
                 .map(|ad| ad.status_json(state.settings.adaptive_paths))
                 .unwrap_or_else(|| AdaptivePaths::new(configured)
@@ -1067,7 +1131,18 @@ impl CoreManager {
         };
         let concord_version = version(&state.settings.concord_bin.clone());
         let yamabiko_version = version(&state.settings.yamabiko_bin.clone());
+        let st = &state.settings;
         json!({"concord": self.concord.status_json(), "tsubasa": nodes,
+            "effectiveSettings": {
+                "adaptivePaths": st.adaptive_paths,
+                "adaptiveIdlePaths": st.adaptive_idle_paths,
+                "adaptiveBusyPaths": st.adaptive_busy_paths,
+                "adaptiveIdleMins": st.adaptive_idle_mins,
+                "adaptiveBusySecs": st.adaptive_busy_secs,
+                "adaptiveBusyKbps": st.adaptive_busy_kbps,
+                "adaptiveBusyConns": st.adaptive_busy_conns,
+                "adaptiveCooldownSecs": st.adaptive_cooldown_secs,
+                "yamabikoIdleSleepMins": st.yamabiko_idle_sleep_mins },
             "concordVersion": concord_version,
             "yamabikoVersion": yamabiko_version})
     }
@@ -1284,13 +1359,99 @@ mod adaptive_tests {
         assert_eq!(ad.tick(t + Duration::from_secs(300), 0, 0, true), Some(1));
     }
     #[test]
-    fn active_connections_block_downgrade_and_reset_timer() {
+    fn probes_and_idle_conns_do_not_block_downgrade() {
+        // Delay probe every 60s (1 conn, ~2 KiB/s) + persistent idle
+        // conns: downgrade still happens after idle_secs of low rate.
+        let mut ad = AdaptivePaths::new(6);
+        let t = t0();
+        let mut switched = None;
+        for sec in (0..=300).step_by(10) {
+            let conns = if sec % 60 == 0 { 3 } else { 2 };
+            switched = ad.tick(t + Duration::from_secs(sec), 2 * 1024, conns, true)
+                .or(switched);
+        }
+        assert_eq!(switched, Some(1));
+        assert!(ad.reason.contains("KiB/s") && ad.reason.contains("连接"));
+    }
+    #[test]
+    fn fresh_conn_guard_defers_downgrade_at_most_60s() {
+        let mut ad = AdaptivePaths::new(4);
+        let t = t0();
+        let cfg = AdaptiveCfg::default();
+        ad.tick_cfg(t, 0, 1, true, &cfg, false);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(300), 0, 1, true, &cfg, true), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(359), 0, 1, true, &cfg, true), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(361), 0, 1, true, &cfg, true), Some(1));
+    }
+    #[test]
+    fn real_traffic_blocks_downgrade_and_resets_timer() {
         let mut ad = AdaptivePaths::new(4);
         let t = t0();
         ad.tick(t, 0, 0, true);
-        ad.tick(t + Duration::from_secs(290), 0, 2, true); // resets low timer
+        ad.tick(t + Duration::from_secs(290), 1_000_000, 2, true); // full tier
         assert_eq!(ad.tick(t + Duration::from_secs(400), 0, 0, true), None);
         assert_eq!(ad.tick(t + Duration::from_secs(700), 0, 0, true), Some(1));
+    }
+    #[test]
+    fn many_idle_conns_do_not_upgrade() {
+        let mut ad = AdaptivePaths::new(4);
+        ad.current = 1;
+        let t = t0();
+        for sec in (0..=120).step_by(10) {
+            assert_eq!(ad.tick(t + Duration::from_secs(sec), 1024, 20, true), None);
+        }
+        assert_eq!(ad.current, 1);
+        // Same conn count with real rate upgrades after busy_secs.
+        ad.tick(t + Duration::from_secs(130), 100 * 1024, 20, true);
+        assert_eq!(ad.tick(t + Duration::from_secs(161), 100 * 1024, 20, true), Some(4));
+    }
+    #[test]
+    fn tier_mapping_paths6_busy15() {
+        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 6, busy_conns: 15,
+            busy_bps: 256 * 1024, ..Default::default() };
+        let r = 100 * 1024; // meaningful rate, below 2/3 busy_bps
+        assert_eq!(desired_paths(&cfg, r, 15), 6);
+        assert_eq!(desired_paths(&cfg, r, 14), 4);
+        assert_eq!(desired_paths(&cfg, r, 10), 4);
+        assert_eq!(desired_paths(&cfg, r, 9), 2);
+        assert_eq!(desired_paths(&cfg, r, 5), 2);
+        // Below 1/3 conns: rate floor tier; idle rate: idle paths
+        // regardless of persistent idle connections.
+        assert_eq!(desired_paths(&cfg, r, 4), 2);
+        assert_eq!(desired_paths(&cfg, 2 * 1024, 20), 1);
+        // Rate tiers alone.
+        assert_eq!(desired_paths(&cfg, 256 * 1024, 0), 6);
+        assert_eq!(desired_paths(&cfg, 180 * 1024, 0), 4);
+        assert_eq!(desired_paths(&cfg, 40 * 1024, 0), 2);
+    }
+    #[test]
+    fn tier_step_down_slow_step_up_fast() {
+        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 6, busy_conns: 15,
+            idle_secs: 300, busy_secs: 10, cooldown_secs: 60,
+            ..Default::default() };
+        let mut ad = AdaptivePaths::new(6);
+        let t = t0();
+        // 7 conns meaningful rate -> target 2, only after idle_secs.
+        assert_eq!(ad.tick_cfg(t, 100 * 1024, 7, true, &cfg, false), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(299), 100 * 1024, 7, true, &cfg, false), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(300), 100 * 1024, 7, true, &cfg, false), Some(2));
+        assert!(ad.reason.contains("档位"));
+        // Back to 12 conns -> target 4 after busy_secs, cooldown ignored.
+        ad.tick_cfg(t + Duration::from_secs(301), 100 * 1024, 12, true, &cfg, false);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(311), 100 * 1024, 12, true, &cfg, false), Some(4));
+    }
+    #[test]
+    fn sleep_due_ignores_probes_but_not_traffic() {
+        let t = t0();
+        // Low rate for full sleep period -> due (probe conns irrelevant).
+        assert!(sleep_due(Some(t), t + Duration::from_secs(300), 300, 2 * 1024, false));
+        assert!(!sleep_due(Some(t), t + Duration::from_secs(299), 300, 2 * 1024, false));
+        // Meaningful rate or fresh-conn guard -> not due.
+        assert!(!sleep_due(Some(t), t + Duration::from_secs(600), 300, 100 * 1024, false));
+        assert!(!sleep_due(Some(t), t + Duration::from_secs(330), 300, 0, true));
+        // Protection is bounded: 60s past due, sleep anyway.
+        assert!(sleep_due(Some(t), t + Duration::from_secs(361), 300, 0, true));
+        assert!(!sleep_due(None, t + Duration::from_secs(600), 300, 0, false));
     }
     #[test]
     fn upgrades_after_sustained_traffic_with_cooldown() {
@@ -1298,10 +1459,9 @@ mod adaptive_tests {
         let t = t0();
         ad.tick(t, 0, 0, true);
         assert_eq!(ad.tick(t + Duration::from_secs(300), 0, 0, true), Some(1));
-        // Traffic immediately: cooldown (120s) blocks upgrade at +330.
+        // Step up is fast: busy_secs sustained, cooldown ignored.
         ad.tick(t + Duration::from_secs(301), 1_000_000, 8, true);
-        assert_eq!(ad.tick(t + Duration::from_secs(331), 1_000_000, 8, true), None);
-        assert_eq!(ad.tick(t + Duration::from_secs(421), 1_000_000, 8, true), Some(4));
+        assert_eq!(ad.tick(t + Duration::from_secs(331), 1_000_000, 8, true), Some(4));
     }
     #[test]
     fn brief_spike_does_not_upgrade() {
