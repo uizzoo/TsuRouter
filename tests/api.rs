@@ -80,6 +80,21 @@ fn full_panel_flow() {
     let mut v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["settings"]["panelEnabled"], true, "{body}");
     assert_eq!(v["settings"]["concordController"], "0.0.0.0:19090", "{body}");
+    // Tsubasa global settings save -> overview metrics effectiveSettings.
+    v["settings"]["adaptiveBusySecs"] = serde_json::json!(10);
+    v["settings"]["adaptiveBusyConns"] = serde_json::json!(15);
+    v["settings"]["adaptiveCooldownSecs"] = serde_json::json!(60);
+    v["settings"]["yamabikoIdleSleepMins"] = serde_json::json!(5);
+    let settings = v["settings"].to_string();
+    assert_eq!(http(port, "PUT", "/api/v1/settings", Some(&token), Some(&settings)).0, 200);
+    let (status, body) = http(port, "GET", "/api/v1/metrics", Some(&token), None);
+    assert_eq!(status, 200, "{body}");
+    let m: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let es = &m["cores"]["effectiveSettings"];
+    assert_eq!(es["adaptiveBusySecs"], 10, "{body}");
+    assert_eq!(es["adaptiveBusyConns"], 15, "{body}");
+    assert_eq!(es["adaptiveCooldownSecs"], 60, "{body}");
+    assert_eq!(es["yamabikoIdleSleepMins"], 5, "{body}");
     // Turn the panel off -> bare-core mode: static status page + health only.
     v["settings"]["panelEnabled"] = serde_json::json!(false);
     let settings = v["settings"].to_string();
