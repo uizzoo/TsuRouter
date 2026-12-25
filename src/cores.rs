@@ -1041,10 +1041,17 @@ impl CoreManager {
                 .map(|ad| ad.status_json(state.settings.adaptive_paths))
                 .unwrap_or_else(|| AdaptivePaths::new(configured)
                     .status_json(state.settings.adaptive_paths));
+            let sleeping = self.sleeping.contains(&ep.node_id);
+            let running = proc.as_ref()
+                .and_then(|p| p.get("running")).and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let current = adaptive.get("currentPaths")
+                .and_then(|v| v.as_u64()).unwrap_or(configured as u64) as u8;
+            let paths_detail = normalize_paths(&control, &metrics, current, running, sleeping);
             nodes.push(json!({"nodeId": ep.node_id, "name": ep.name, "socksPort": ep.socks_port,
                 "process": proc, "metrics": metrics, "control": control,
-                "adaptivePaths": adaptive,
-                "sleeping": self.sleeping.contains(&ep.node_id),
+                "adaptivePaths": adaptive, "pathsDetail": paths_detail,
+                "sleeping": sleeping,
                 "wakeActiveConns": self.wake_listeners.get(&ep.node_id)
                     .map(|w| w.active_conns.load(Ordering::Relaxed)).unwrap_or(0)}));
         }
@@ -1105,6 +1112,54 @@ pub fn core_version(bin: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Normalize yamabiko control /status per-path data for the overview.
+/// Shapes seen: top-level `paths` (omitted when <=1 path!), and
+/// `servers[].paths`. Each entry: id/active/dead/active_in/rtt_ms/
+/// loss/loss_in/sent/received. Defensive about variants/renames.
+/// Running node with no path data still yields `current` rows (single
+/// path is omitted upstream; metrics fill rtt/loss for that row).
+pub fn normalize_paths(control: &Value, metrics: &Value, current: u8,
+                       running: bool, sleeping: bool) -> Value {
+    if sleeping || !running { return json!([]); }
+    let mut raw: Vec<&Value> = Vec::new();
+    fn collect<'a>(v: Option<&'a Value>, raw: &mut Vec<&'a Value>) {
+        if let Some(arr) = v.and_then(|x| x.as_array()) {
+            raw.extend(arr.iter().filter(|e| e.is_object()));
+        }
+    }
+    collect(control.get("paths"), &mut raw);
+    if raw.is_empty() {
+        if let Some(servers) = control.get("servers").and_then(|s| s.as_array()) {
+            for s in servers { collect(s.get("paths"), &mut raw); }
+        }
+    }
+    if raw.is_empty() { collect(control.get("stats").and_then(|s| s.get("paths")), &mut raw); }
+    let num = |e: &Value, keys: &[&str]| keys.iter()
+        .find_map(|k| e.get(k).and_then(|v| v.as_f64()));
+    let flag = |e: &Value, keys: &[&str]| keys.iter()
+        .any(|k| e.get(k).and_then(|v| v.as_bool()).unwrap_or(false));
+    if raw.is_empty() {
+        let n = current.max(1);
+        return Value::Array((0..n).map(|i| json!({
+            "id": i, "active": i == 0, "dead": false, "activeIn": i == 0,
+            "rttMs": if n == 1 { metrics.get("rtt_ms").cloned().unwrap_or(Value::Null) } else { Value::Null },
+            "loss": if n == 1 { metrics.get("loss_pct").and_then(|v| v.as_f64()).map(|p| json!(p / 100.0)).unwrap_or(Value::Null) } else { Value::Null },
+            "lossIn": Value::Null, "sent": Value::Null, "received": Value::Null,
+            "synthetic": true })).collect());
+    }
+    Value::Array(raw.iter().enumerate().map(|(i, e)| json!({
+        "id": num(e, &["id", "index"]).map(|v| v as i64).unwrap_or(i as i64),
+        "active": flag(e, &["active", "carries", "in_use"]),
+        "dead": flag(e, &["dead", "down"]),
+        "activeIn": flag(e, &["active_in", "activeIn", "carries_in"]),
+        "rttMs": num(e, &["rtt_ms", "rttMs", "min_rtt_ms", "rtt"]),
+        "loss": num(e, &["loss", "loss_out"]),
+        "lossIn": num(e, &["loss_in", "lossIn"]),
+        "sent": num(e, &["sent", "tx", "datagrams_sent"]),
+        "received": num(e, &["received", "recv", "rx", "datagrams_received"]),
+        "synthetic": false })).collect())
 }
 
 /// Minimal HTTP/1.1 client for loopback control APIs (Concord / yamabiko).
@@ -1198,6 +1253,27 @@ pub fn diagnostics(state: &AppState) -> Value {
 #[cfg(test)]
 mod adaptive_tests {
     use super::*;
+    #[test]
+    fn normalize_paths_shapes() {
+        let c = json!({"paths": [
+            {"id":0,"active":true,"dead":false,"rtt_ms":42,"loss":0.01,"loss_in":0.02,"sent":100,"received":99,"active_in":true},
+            {"id":1,"active":false,"dead":true,"rtt_ms":0,"sent":10,"received":0}]});
+        let v = normalize_paths(&c, &Value::Null, 4, true, false);
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["rttMs"], 42.0); assert_eq!(v[0]["activeIn"], true);
+        assert_eq!(v[1]["dead"], true); assert_eq!(v[1]["loss"], Value::Null);
+        // servers[].paths shape
+        let c2 = json!({"servers":[{"name":"x","paths":[{"id":0,"active":true,"rtt_ms":10}]}]});
+        assert_eq!(normalize_paths(&c2, &Value::Null, 4, true, false).as_array().unwrap().len(), 1);
+        // single path omitted upstream -> synthetic row from metrics
+        let v3 = normalize_paths(&json!({}), &json!({"rtt_ms":55,"loss_pct":1.5}), 1, true, false);
+        assert_eq!(v3.as_array().unwrap().len(), 1);
+        assert_eq!(v3[0]["rttMs"], 55); assert_eq!(v3[0]["loss"], 0.015);
+        // no data but current=4 -> 4 rows; sleeping/stopped -> none
+        assert_eq!(normalize_paths(&Value::Null, &Value::Null, 4, true, false).as_array().unwrap().len(), 4);
+        assert_eq!(normalize_paths(&c, &Value::Null, 4, true, true).as_array().unwrap().len(), 0);
+        assert_eq!(normalize_paths(&c, &Value::Null, 4, false, false).as_array().unwrap().len(), 0);
+    }
     fn t0() -> Instant { Instant::now() }
     #[test]
     fn downgrades_only_after_five_idle_minutes() {
