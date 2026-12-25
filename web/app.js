@@ -129,6 +129,30 @@ function renderCores() {
   $("#tsubasa-detail").innerHTML = rows
     ? `<table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th><th>paths 当前/配置</th></tr>${rows}</table>`
     : `<p class="muted">还没有 tsubasa 节点，导入一条 tsubasa:// 链接试试。</p>`;
+  const pct = v => v == null ? "—" : (Number(v) * 100).toFixed(2) + "%";
+  const pathRows = (cores.tsubasa || []).flatMap(n => {
+    const ap = n.adaptivePaths || {};
+    if (n.sleeping) return [`<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
+      <td colspan="6" class="muted">睡眠中（有流量自动唤醒）· 配置 ${ap.configuredPaths ?? "—"} 条</td></tr>`];
+    if (!n.process?.running) return [`<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
+      <td colspan="6" class="muted">未运行</td></tr>`];
+    const list = n.pathsDetail || [];
+    if (!list.length) return [`<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
+      <td colspan="6" class="muted">运行中，等待 paths 数据…</td></tr>`];
+    return list.map((p, i) => {
+      const state = p.dead ? "已失效" : p.active ? "使用中" : "备用/探测";
+      const dir = p.activeIn ? " · 回程使用" : "";
+      return `<tr><td>${i === 0 ? `<span class="badge tsu">tsubasa</span> ${esc(n.name)}` : ""}</td>
+        <td>path ${esc(p.id ?? i)}</td><td>${state}${dir}</td>
+        <td>${p.rttMs != null ? Number(p.rttMs).toFixed(0) + " ms" : "—"}</td>
+        <td>${pct(p.loss)} / ${pct(p.lossIn)}</td>
+        <td>${p.sent ?? "—"} / ${p.received ?? "—"}</td>
+        <td class="muted">${i === 0 ? `${list.length} 条 · 配置 ${ap.configuredPaths ?? "—"}${ap.reason ? " · " + esc(ap.reason) : ""}` : ""}</td></tr>`;
+    });
+  }).join("");
+  $("#paths-detail").innerHTML = pathRows
+    ? `<table><tr><th>节点</th><th>路径</th><th>状态</th><th>RTT</th><th>丢包 出/入</th><th>包 发/收</th><th></th></tr>${pathRows}</table>`
+    : `<p class="muted">还没有 tsubasa 节点。</p>`;
 }
 function renderConnections() {
   if (!metrics) return;
@@ -634,7 +658,7 @@ $("#save-dns").onclick = async () => {
   try { await api("/api/v1/dns", { method: "PUT", body: dns }); toast("DNS 已保存"); refreshState(); }
   catch (e) { toast(e.message); }
 };
-$("#save-settings").onclick = async () => {
+const saveSettings = async () => {
   const numIds = ["#set-adaptive-idle-paths", "#set-adaptive-busy-paths",
     "#set-adaptive-idle-mins", "#set-adaptive-busy-secs", "#set-adaptive-busy-kbps",
     "#set-adaptive-busy-conns", "#set-adaptive-cooldown", "#set-idle-sleep"];
@@ -657,6 +681,8 @@ $("#save-settings").onclick = async () => {
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
     toast("设置已保存"); refreshState(); } catch (e) { toast(e.message); }
 };
+$("#save-settings").onclick = saveSettings;
+$("#save-tsubasa-settings").onclick = saveSettings;
 $("#save-panel").onclick = async () => {
   const panelEnabled = $("#set-panel").checked;
   if (!panelEnabled && !confirm("关闭 Web 面板后将裸核运行：日常管理用 zashboard，导入节点/重新打开面板需 SSH 输入 tr。确定关闭？")) return;
