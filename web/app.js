@@ -28,23 +28,47 @@ function fmtRate(n) {
 }
 const fmtBytes = n => fmtRate(n).replace("/s", "");
 
-// ---- Dashboard card layout (order / width / hidden, localStorage) ----
+// ---- Dashboard card layout (order / width / height / hidden) ----
+// Width uses fixed S/M/L presets (1/2/3 grid units); height too,
+// plus 0 = auto (card grows with its content, the paths card
+// default so every path sub-card shows without inner scrolling).
+// Preset heights span uniform grid rows so edges line up; overflow
+// scrolls inside those cards.
 const DASH_KEY = "tsurouter.dashboardLayout.v1";
 const DASH_DEFAULT = { order: ["traffic", "core", "tsubasa", "paths", "import"],
-  widths: { traffic: 2, paths: 2 }, hidden: [] };
+  widths: { traffic: 2, paths: 2 },
+  heights: { traffic: 1, core: 1, tsubasa: 1, paths: 0, import: 1 },
+  hidden: [] };
 let dashLayout = loadDashLayout();
 let dashEditing = false;
 function loadDashLayout() {
   try {
     const v = JSON.parse(localStorage.getItem(DASH_KEY) || "null");
-    if (v && Array.isArray(v.order)) return { order: v.order,
-      widths: v.widths || {}, hidden: Array.isArray(v.hidden) ? v.hidden : [] };
+    if (v && Array.isArray(v.order)) {
+      const plain = o => o && typeof o === "object" && !Array.isArray(o) ? o : {};
+      // Merge over defaults so layouts saved before heights existed
+      // (or missing a card) get the default preset, e.g. paths = auto.
+      const heights = { ...DASH_DEFAULT.heights, ...plain(v.heights) };
+      // One-time migration: layouts saved before auto height existed
+      // carry the old paths default M (2) even if never touched;
+      // switch that to auto once. After the next save the marker is
+      // set, so a height the user picks manually is respected.
+      if (!v.autoHeightMigrated && Number(heights.paths) === 2) heights.paths = 0;
+      return { order: v.order,
+        widths: { ...DASH_DEFAULT.widths, ...plain(v.widths) },
+        heights,
+        hidden: Array.isArray(v.hidden) ? v.hidden : [],
+        autoHeightMigrated: !!v.autoHeightMigrated };
+    }
   } catch {}
   return JSON.parse(JSON.stringify(DASH_DEFAULT));
 }
+const dashSize = v => Math.min(3, Math.max(1, Number(v) || 1));
+const dashHeight = v => Number(v) === 0 ? 0 : dashSize(v); // 0 = auto
 function saveDashLayout() {
   const grid = $("#dashboard-grid"); if (!grid) return;
   dashLayout.order = [...grid.querySelectorAll("[data-card]")].map(c => c.dataset.card);
+  dashLayout.autoHeightMigrated = true;
   try { localStorage.setItem(DASH_KEY, JSON.stringify(dashLayout)); } catch {}
 }
 function applyDashLayout() {
@@ -55,10 +79,13 @@ function applyDashLayout() {
     ...cards.map(c => c.dataset.card).filter(id => !dashLayout.order.includes(id))];
   ordered.forEach(id => grid.appendChild(byId[id]));
   cards.forEach(c => {
-    const w = Math.min(3, Math.max(1, Number(dashLayout.widths[c.dataset.card]) || 1));
-    c.classList.remove("w1", "w2", "w3"); c.classList.add("w" + w);
+    const w = dashSize(dashLayout.widths[c.dataset.card]);
+    const h = dashHeight(dashLayout.heights[c.dataset.card]);
+    c.classList.remove("w1", "w2", "w3", "h1", "h2", "h3", "hauto");
+    c.classList.add("w" + w, h ? "h" + h : "hauto");
     c.classList.toggle("card-hidden", dashLayout.hidden.includes(c.dataset.card));
     const sel = c.querySelector(".dash-width"); if (sel) sel.value = String(w);
+    const hsel = c.querySelector(".dash-height"); if (hsel) hsel.value = String(h);
     const hideBtn = c.querySelector(".dash-hide");
     if (hideBtn) hideBtn.textContent = dashLayout.hidden.includes(c.dataset.card) ? "显示" : "隐藏";
   });
@@ -73,21 +100,39 @@ function moveCard(card, dir) {
 function initDashboardLayout() {
   const grid = $("#dashboard-grid"); if (!grid) return;
   grid.querySelectorAll("[data-card]").forEach(card => {
+    // Wrap card content so it scrolls inside the fixed preset height
+    // while the title/edit bar stay put.
+    if (!card.querySelector(":scope > .dash-card-body")) {
+      const body = document.createElement("div");
+      body.className = "dash-card-body";
+      [...card.childNodes].forEach(n => {
+        if (!(n.nodeType === 1 && n.tagName === "H3")) body.appendChild(n);
+      });
+      card.appendChild(body);
+    }
     const bar = document.createElement("div");
     bar.className = "dash-card-bar";
     bar.innerHTML = `<span class="dash-handle" draggable="true" title="拖动排序">⠿</span>
       <span class="dash-card-name">${esc(card.dataset.title || card.dataset.card)}</span>
       <button class="dash-up" title="上移">↑</button>
       <button class="dash-down" title="下移">↓</button>
-      <select class="dash-width" title="宽度">
+      <label class="dash-size">宽<select class="dash-width" title="宽度">
         <option value="1">S</option><option value="2">M</option><option value="3">L</option>
-      </select>
+      </select></label>
+      <label class="dash-size">高<select class="dash-height" title="高度">
+        <option value="0">自动</option>
+        <option value="1">S</option><option value="2">M</option><option value="3">L</option>
+      </select></label>
       <button class="dash-hide">隐藏</button>`;
     card.prepend(bar);
     bar.querySelector(".dash-up").onclick = () => moveCard(card, -1);
     bar.querySelector(".dash-down").onclick = () => moveCard(card, 1);
     bar.querySelector(".dash-width").onchange = e => {
-      dashLayout.widths[card.dataset.card] = Number(e.target.value);
+      dashLayout.widths[card.dataset.card] = dashSize(e.target.value);
+      applyDashLayout(); saveDashLayout();
+    };
+    bar.querySelector(".dash-height").onchange = e => {
+      dashLayout.heights[card.dataset.card] = dashHeight(e.target.value);
       applyDashLayout(); saveDashLayout();
     };
     bar.querySelector(".dash-hide").onclick = () => {
@@ -193,6 +238,12 @@ function onMetrics(m) {
 }
 function drawChart() {
   const c = $("#chart"); if (!c) return;
+  // Match the bitmap to the displayed size (card preset height), so
+  // the line/labels are not squashed by CSS scaling.
+  const cw = c.clientWidth, ch = c.clientHeight;
+  if (cw > 0 && ch > 0 && (Math.abs(c.width - cw) > 1 || Math.abs(c.height - ch) > 1)) {
+    c.width = cw; c.height = ch;
+  }
   const ctx = c.getContext("2d"), W = c.width, H = c.height;
   ctx.clearRect(0, 0, W, H);
   const max = Math.max(1024, ...history.down, ...history.up);
@@ -221,17 +272,17 @@ function renderCores() {
   const rows = (cores.tsubasa || []).map(n => {
     const m = n.metrics || {};
     return `<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
-      <td>${n.sleeping ? "睡眠中（有流量自动唤醒）" : n.process?.running ? "运行中" : "未运行"}</td>
-      <td>${m.rtt_ms != null ? Number(m.rtt_ms).toFixed(0) + " ms" : "—"}</td>
-      <td>${m.loss_pct != null ? Number(m.loss_pct).toFixed(3) + "%" : "—"}</td>
-      <td>${m.recovered ?? "—"}</td>
-      <td>${m.btlbw_mbps != null ? Number(m.btlbw_mbps).toFixed(1) + " Mbps" : "—"}</td>
-      <td>${n.adaptivePaths ? `${n.adaptivePaths.currentPaths}/${n.adaptivePaths.configuredPaths}` +
+      <td data-label="状态">${n.sleeping ? "睡眠中（有流量自动唤醒）" : n.process?.running ? "运行中" : "未运行"}</td>
+      <td data-label="RTT">${m.rtt_ms != null ? Number(m.rtt_ms).toFixed(0) + " ms" : "—"}</td>
+      <td data-label="残余丢包">${m.loss_pct != null ? Number(m.loss_pct).toFixed(3) + "%" : "—"}</td>
+      <td data-label="FEC 补回">${m.recovered ?? "—"}</td>
+      <td data-label="带宽估计">${m.btlbw_mbps != null ? Number(m.btlbw_mbps).toFixed(1) + " Mbps" : "—"}</td>
+      <td data-label="paths 当前/配置">${n.adaptivePaths ? `${n.adaptivePaths.currentPaths}/${n.adaptivePaths.configuredPaths}` +
         (n.adaptivePaths.reason
           ? ` <span class="muted">${esc(n.adaptivePaths.reason)}</span>` : "") : "—"}</td></tr>`;
   }).join("");
   $("#tsubasa-detail").innerHTML = rows
-    ? `<table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th><th>paths 当前/配置</th></tr>${rows}</table>`
+    ? `<div class="table-scroll"><table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th><th>paths 当前/配置</th></tr>${rows}</table></div>`
     : `<p class="muted">还没有 tsubasa 节点，导入一条 tsubasa:// 链接试试。</p>`;
   const pct = v => v == null ? "—" : (Number(v) * 100).toFixed(2) + "%";
   const lossCls = v => v == null ? "" : v >= 0.05 ? "bad" : v >= 0.01 ? "warn" : "good";
@@ -257,23 +308,22 @@ function renderCores() {
     if (!running) return `<section class="path-node">${head}</section>`;
     const list = n.pathsDetail || [];
     if (!list.length) return `<section class="path-node">${head}<p class="muted path-empty">等待 paths 数据…</p></section>`;
-    const rows = list.map((p, i) => {
+    const cards = list.map((p, i) => {
       const st = p.dead ? ["已失效", "dead"] : p.active ? ["使用中", "active"] : ["备用探测", "standby"];
-      return `<div class="path-row ${st[1]}">
-        <span class="path-id">#${esc(p.id ?? i)}</span>
-        <span class="path-state"><span class="pill ${st[1]}">${st[0]}</span>${p.activeIn ? `<span class="pill inbound">回程</span>` : ""}</span>
-        <span class="path-num">${p.rttMs != null ? Number(p.rttMs).toFixed(0) + " ms" : "—"}</span>
-        <span class="path-num path-loss ${lossCls(Math.max(p.loss ?? 0, p.lossIn ?? 0))}">↓ ${pct(p.lossIn)}&ensp;↑ ${pct(p.loss)}</span>
-        <span class="path-num path-pkts">${fmtNum(p.sent)} / ${fmtNum(p.received)}</span>
+      return `<div class="path-card ${st[1]}">
+        <div class="path-card-top">
+          <span class="path-id">#${esc(p.id ?? i)}</span>
+          <span class="path-state"><span class="pill ${st[1]}">${st[0]}</span>${p.activeIn ? `<span class="pill inbound">回程</span>` : ""}</span>
+          <span class="path-rtt">${p.rttMs != null ? Number(p.rttMs).toFixed(0) + " ms" : "—"}</span>
+        </div>
+        <div class="path-card-meta">
+          <span class="path-loss ${lossCls(Math.max(p.loss ?? 0, p.lossIn ?? 0))}">丢包 ↓${pct(p.lossIn)} ↑${pct(p.loss)}</span>
+          <span class="path-pkts">包 ${fmtNum(p.sent)}/${fmtNum(p.received)}</span>
+        </div>
       </div>`;
     }).join("");
     return `<section class="path-node">${head}
-      <div class="path-table">
-        <div class="path-row path-colhead"><span>Path</span><span>状态</span>
-          <span class="path-num">RTT</span><span class="path-num">丢包 ↓/↑</span>
-          <span class="path-num">包 发/收</span></div>
-        ${rows}
-      </div></section>`;
+      <div class="path-cards">${cards}</div></section>`;
   }).join("");
   $("#paths-detail").innerHTML =
     `<div class="paths-settings"><span class="paths-settings-label">生效设置</span><div class="chips">${chips}</div></div>` +
@@ -282,13 +332,13 @@ function renderCores() {
 function renderConnections() {
   if (!metrics) return;
   const list = metrics.connections || [];
-  $("#connections").innerHTML = list.length ? `<table>
+  $("#connections").innerHTML = list.length ? `<div class="table-scroll"><table>
     <tr><th>目标</th><th>链路</th><th>规则</th><th>↓/↑</th><th></th></tr>
     ${list.slice(0, 200).map(c => `<tr>
       <td>${esc(c.metadata?.host || c.metadata?.destinationIP || "")}:${esc(c.metadata?.destinationPort || "")}</td>
-      <td>${esc((c.chains || []).join(" → "))}</td><td>${esc(c.rule || "")}</td>
-      <td>${fmtBytes(c.download || 0)} / ${fmtBytes(c.upload || 0)}</td>
-      <td><button data-close-conn="${esc(c.id)}">断开</button></td></tr>`).join("")}</table>`
+      <td data-label="链路">${esc((c.chains || []).join(" → "))}</td><td data-label="规则">${esc(c.rule || "")}</td>
+      <td data-label="↓/↑">${fmtBytes(c.download || 0)} / ${fmtBytes(c.upload || 0)}</td>
+      <td><button data-close-conn="${esc(c.id)}">断开</button></td></tr>`).join("")}</table></div>`
     : `<p class="muted">暂无连接（Concord 未运行或无流量）。</p>`;
   $$("[data-close-conn]").forEach(b => b.onclick = async () => {
     await api(`/api/v1/connections/${b.dataset.closeConn}`, { method: "DELETE" });
@@ -319,6 +369,7 @@ function renderAll() {
   $("#set-adaptive-busy-conns").value = state.settings.adaptiveBusyConns ?? 4;
   $("#set-adaptive-cooldown").value = state.settings.adaptiveCooldownSecs ?? 120;
   $("#set-idle-sleep").value = state.settings.yamabikoIdleSleepMins ?? 10;
+  $("#set-yamabiko-threads").value = state.settings.yamabikoThreads ?? 2;
   $("#set-panel").checked = state.settings.panelEnabled !== false;
   $("#set-controller").value = state.settings.concordController || "0.0.0.0:19090";
 }
@@ -326,16 +377,16 @@ function nodeTable(nodes, kind) {
   const filter = ($("#node-filter").value || "").toLowerCase();
   const rows = nodes.filter(n => n.name.toLowerCase().includes(filter)).map(n => `
     <tr><td><span class="badge ${kind === "tsubasa" ? "tsu" : ""}">${kind}</span> <b>${esc(n.name)}</b></td>
-    <td>${esc(n.server || n.config?.server || "")}${n.config?.port ? ":" + n.config.port : ""}</td>
-    <td>${esc(n.transport || n.kind || "")}${n.look ? " · look=" + esc(n.look) : ""}${n.obfs ? " · obfs" : ""}</td>
-    <td>${n.enabled ? "启用" : "禁用"}${kind === "tsubasa"
+    <td data-label="服务器">${esc(n.server || n.config?.server || "")}${n.config?.port ? ":" + n.config.port : ""}</td>
+    <td data-label="协议">${esc(n.transport || n.kind || "")}${n.look ? " · look=" + esc(n.look) : ""}${n.obfs ? " · obfs" : ""}</td>
+    <td data-label="状态">${n.enabled ? "启用" : "禁用"}${kind === "tsubasa"
       ? `<br><span class="muted">注入: ${(n.injectGroups || []).length
           ? esc(n.injectGroups.join("、")) : "自动"}</span>` : ""}</td>
     <td><button data-delay="${esc(n.name)}">测延迟</button>
         <button data-toggle-${kind}="${esc(n.id)}">${n.enabled ? "禁用" : "启用"}</button>
         <button data-edit-${kind}="${esc(n.id)}">编辑</button>
         <button data-del-${kind}="${esc(n.id)}">删除</button></td></tr>`).join("");
-  return rows ? `<table><tr><th>名称</th><th>服务器</th><th>协议</th><th>状态</th><th></th></tr>${rows}</table>`
+  return rows ? `<div class="table-scroll"><table><tr><th>名称</th><th>服务器</th><th>协议</th><th>状态</th><th></th></tr>${rows}</table></div>`
     : `<p class="muted">暂无节点。</p>`;
 }
 function renderNodes() {
@@ -419,44 +470,176 @@ function pickGroups(title, selected, extraGroups) {
   });
 }
 
-async function editTsubasa(id) {
+function editTsubasa(id) {
   const n = state.tsubasaNodes.find(x => x.id === id); if (!n) return;
-  const name = prompt("名称", n.name); if (name == null) return;
-  const server = prompt("服务器 host:port", n.server); if (server == null) return;
-  const transport = prompt("transport: udp/tcp/faketcp/faketcp-auto/auto", n.transport); if (transport == null) return;
-  const look = prompt("look: 空/quic/tls", n.look); if (look == null) return;
-  const sni = prompt("sni 伪装域名", n.sni); if (sni == null) return;
-  const paths = prompt("paths 多路径 1-8", n.advanced?.paths ?? 4); if (paths == null) return;
-  const fecOn = prompt("FEC 启用? y/n", n.advanced?.fecEnabled === false ? "n" : "y"); if (fecOn == null) return;
-  const fecMin = prompt("fec.min 最少修复包 (空或0=自适应, 无丢包不发)", n.advanced?.fecMin ?? "");
-  if (fecMin == null) return;
-  const fec = prompt("FEC 残余丢包目标 fec.target", n.advanced?.fecTarget ?? 0.001); if (fec == null) return;
-  const fecGen = prompt("fec.gen 分组大小", n.advanced?.fecGen ?? 16); if (fecGen == null) return;
-  const harq = prompt("FEC HARQ? y/n", n.advanced?.fecHarq === false ? "n" : "y"); if (harq == null) return;
-  const ip = prompt("内层 IP (tun-addr, 空=默认 10.9.0.2/24)", n.ip ?? ""); if (ip == null) return;
-  const hop = prompt("hop 间隔 (如 10m, 空=关)", n.advanced?.hop ?? ""); if (hop == null) return;
-  const keepalive = prompt("keepalive 服务器探活间隔 (如 15s/30s/1m, 1s-10m)", n.advanced?.keepalive ?? "15s");
-  if (keepalive == null) return;
-  if (!/^\d+[sm]$/.test(keepalive.trim())) { toast("keepalive 格式应为如 15s、1m"); return; }
-  const nums = [paths, fec, fecGen, fecMin.trim() === "" ? "0" : fecMin];
-  if (nums.some(v => String(v).trim() === "" || !Number.isFinite(Number(v)))) {
-    toast("paths/FEC 必须是数字（fec.target 不能留空）"); return;
-  }
-  if (!Number.isInteger(Number(paths)) || !Number.isInteger(Number(fecGen))
-      || !Number.isInteger(Number(fecMin.trim() === "" ? "0" : fecMin))) {
-    toast("paths/fec.gen/fec.min 必须是整数"); return;
-  }
-  if (n.advanced?.rawToml) toast("注意：该节点有 raw TOML，paths/FEC/keepalive 面板值不生效");
-  const adv = { ...n.advanced, paths: Number(paths), fecTarget: Number(fec),
-    fecEnabled: fecOn.trim().toLowerCase() !== "n",
-    fecMin: fecMin.trim() === "" || Number(fecMin) === 0 ? null : Number(fecMin),
-    fecGen: Number(fecGen), fecHarq: harq.trim().toLowerCase() !== "n",
-    hop: hop.trim() ? hop.trim() : null, keepalive: keepalive.trim() };
-  const injectGroups = await pickGroups(`节点 ${name} 注入哪些策略组？`, n.injectGroups);
-  if (injectGroups == null) return;
-  api(`/api/v1/tsubasa/nodes/${id}`, { method: "PUT",
-    body: { ...n, name, server, transport, look, sni, ip: ip.trim(), advanced: adv, injectGroups } })
-    .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
+  const a = n.advanced || {};
+  const groups = availableGroups();
+  for (const g of (n.injectGroups || []))
+    if (!groups.some(x => x.name === g)) groups.push({ name: g, src: "不存在" });
+  // Keep an unlisted current value (legacy/manual state) as its own
+  // option; otherwise the browser silently selects the first option and
+  // saving would rewrite the field without the user touching it.
+  const sel = (name, val, opts) => {
+    const cur = String(val ?? "");
+    const all = opts.includes(cur) ? opts : [cur, ...opts];
+    return `<select name="${name}">` + all.map(o =>
+      `<option value="${esc(o)}" ${cur === o ? "selected" : ""}>${esc(o || "（空）")}</option>`).join("") + "</select>";
+  };
+  const fld = (label, inner) => `<label>${label}${inner}</label>`;
+  const inp = (name, val, attrs = "") =>
+    `<input name="${name}" value="${esc(val ?? "")}" ${attrs}>`;
+  const chk = (name, val, label) =>
+    `<label class="check"><input type="checkbox" name="${name}" ${val ? "checked" : ""}> ${label}</label>`;
+  const overlay = document.createElement("div");
+  overlay.className = "picker-overlay";
+  overlay.innerHTML = `<div class="picker card node-edit" role="dialog" aria-modal="true">
+    <h3>编辑 tsubasa 节点</h3>
+    ${a.rawToml ? `<p class="muted">注意：该节点有 raw TOML，paths/FEC/keepalive 面板值不生效。</p>` : ""}
+    <div class="node-edit-body">
+      <h4>基本</h4><div class="form-grid">
+      ${fld("名称", inp("name", n.name, "required"))}
+      ${fld("服务器 host:port", inp("server", n.server, "required"))}
+      ${fld("密码（留空=不改）", `<input name="password" type="password" placeholder="••••••••" autocomplete="new-password">`)}
+      ${fld("transport", sel("transport", n.transport, ["udp", "tcp", "faketcp", "faketcp-auto", "auto"]))}
+      ${fld("look", sel("look", n.look, ["", "quic", "tls"]))}
+      ${fld("sni 伪装域名", inp("sni", n.sni))}
+      ${fld("obfs 前缀", sel("obfsPrefix", n.obfsPrefix, ["", "tls", "none"]))}
+      ${fld("via 中继", inp("via", n.via))}
+      ${fld("内层 IP tun-addr（空=默认）", inp("ip", n.ip))}
+      </div>
+      <div class="check-row">${chk("enabled", n.enabled !== false, "启用")}${chk("obfs", n.obfs, "obfs")}</div>
+      <h4>路径与探活</h4><div class="form-grid">
+      ${fld("paths 多路径 1-8", inp("paths", a.paths ?? 4, 'type="number" min="1" max="8"'))}
+      ${fld("keepalive 探活（如 15s/1m）", inp("keepalive", a.keepalive ?? "15s"))}
+      ${fld("hop 间隔（空=关）", inp("hop", a.hop))}
+      </div>
+      <h4>FEC</h4><div class="form-grid">
+      ${fld("fec.min（空/0=自适应）", inp("fecMin", a.fecMin ?? "", 'type="number" min="0"'))}
+      ${fld("fec.target 残余丢包目标", inp("fecTarget", a.fecTarget ?? 0.001, 'type="number" step="any"'))}
+      ${fld("fec.gen 分组大小", inp("fecGen", a.fecGen ?? 16, 'type="number" min="1"'))}
+      </div>
+      <div class="check-row">${chk("fecEnabled", a.fecEnabled !== false, "FEC 启用")}${chk("fecHarq", a.fecHarq !== false, "HARQ")}</div>
+      <h4>注入策略组</h4>
+      <p class="muted">勾选注入的策略组；全部不勾 = 自动（主选择组）。</p>
+      <input type="search" class="picker-search" placeholder="搜索策略组…">
+      <div class="picker-list node-edit-groups"></div>
+      <h4>高级</h4><div class="form-grid">
+      ${fld("mtu", inp("mtu", a.mtu, 'type="number"'))}
+      ${fld("tun-mtu", inp("tunMtu", a.tunMtu, 'type="number"'))}
+      ${fld("max-rate（如 30M）", inp("maxRate", a.maxRate))}
+      ${fld("conn-window", inp("connWindow", a.connWindow))}
+      ${fld("reorder-hold", inp("reorderHold", a.reorderHold))}
+      ${fld("window", inp("window", a.window))}
+      ${fld("policy", inp("policy", a.policy))}
+      </div>
+      <div class="check-row">
+      ${chk("reorder", a.reorder !== false, "reorder")}${chk("calibrate", a.calibrate !== false, "calibrate")}
+      ${chk("pmtu", a.pmtu !== false, "pmtu")}${chk("streamsTcp", a.streamsTcp !== false, "streams TCP")}
+      ${chk("streamsUdp", a.streamsUdp, "streams UDP")}${chk("ccEnabled", a.ccEnabled, "CC")}
+      </div>
+      ${fld("extra（每行 key=value）", `<textarea name="extra" rows="2">${esc(Object.entries(a.extra || {}).map(([k, v]) => k + "=" + v).join("\n"))}</textarea>`)}
+      ${fld("raw TOML（空=不用）", `<textarea name="rawToml" rows="4">${esc(a.rawToml || "")}</textarea>`)}
+    </div>
+    <p class="node-edit-error muted"></p>
+    <div class="row"><button class="primary node-edit-save">保存</button>
+    <button class="node-edit-cancel">取消</button></div></div>`;
+  document.body.appendChild(overlay);
+  const q = s => overlay.querySelector(`[name="${s}"]`);
+  const checkedGroups = new Set(n.injectGroups || []);
+  const list = overlay.querySelector(".node-edit-groups");
+  const paintGroups = query => {
+    const items = groups.filter(g => g.name.toLowerCase().includes(query.toLowerCase()));
+    list.innerHTML = items.length ? items.map(g =>
+      `<label class="check"><input type="checkbox" value="${esc(g.name)}"
+        ${checkedGroups.has(g.name) ? "checked" : ""}> ${esc(g.name)}
+        <span class="muted">${esc(g.src)}</span></label>`).join("")
+      : `<p class="muted">没有匹配的策略组。</p>`;
+    list.querySelectorAll("input").forEach(cb => cb.onchange = () =>
+      cb.checked ? checkedGroups.add(cb.value) : checkedGroups.delete(cb.value));
+  };
+  paintGroups("");
+  overlay.querySelector(".picker-search").oninput = e => paintGroups(e.target.value);
+  const close = () => overlay.remove();
+  overlay.querySelector(".node-edit-cancel").onclick = close;
+  // No backdrop-click close: this is a long form (bottom sheet on
+  // phones) and an accidental tap outside would discard every edit.
+  const saveBtn = overlay.querySelector(".node-edit-save");
+  saveBtn.onclick = async () => {
+    if (saveBtn.disabled) return;
+    const err = overlay.querySelector(".node-edit-error");
+    const num = (name, required) => {
+      const v = q(name).value.trim();
+      if (v === "") return required ? NaN : null;
+      return Number(v);
+    };
+    const paths = num("paths", true), fecTarget = num("fecTarget", true),
+      fecGen = num("fecGen", true), fecMin = num("fecMin", false);
+    const keepalive = q("keepalive").value.trim();
+    const fail = m => { err.textContent = m; };
+    if (!q("name").value.trim() || !q("server").value.trim()) return fail("名称和服务器不能为空");
+    if (!/^\d+[sm]$/.test(keepalive)) return fail("keepalive 格式应为如 15s、1m");
+    const keepSecs = Number(keepalive.slice(0, -1)) * (keepalive.endsWith("m") ? 60 : 1);
+    if (!(keepSecs >= 1 && keepSecs <= 600)) return fail("keepalive 必须在 1s-10m");
+    if (![paths, fecTarget, fecGen].every(Number.isFinite)
+        || (fecMin !== null && !Number.isFinite(fecMin)))
+      return fail("paths/FEC 必须是数字（fec.target 不能留空）");
+    if (!Number.isInteger(paths) || paths < 1 || paths > 8) return fail("paths 必须是 1-8 整数");
+    if (!(fecTarget > 0 && fecTarget < 1)) return fail("fec.target 必须在 (0,1)");
+    if (!Number.isInteger(fecGen) || fecGen < 1 || fecGen > 256)
+      return fail("fec.gen 必须是 1-256 整数");
+    if (fecMin !== null && (!Number.isInteger(fecMin) || fecMin < 0 || fecMin > 64))
+      return fail("fec.min 必须是 0-64 整数（空/0=自适应）");
+    if (fecMin !== null && fecMin > fecGen) return fail("fec.min 不能大于 fec.gen");
+    const mtu = num("mtu"), tunMtu = num("tunMtu");
+    if ((mtu !== null && (!Number.isInteger(mtu) || mtu < 0))
+        || (tunMtu !== null && (!Number.isInteger(tunMtu) || tunMtu < 0)))
+      return fail("mtu/tun-mtu 必须是非负整数（空=默认）");
+    // Mirror the link parser's compatibility rules: the PUT path does
+    // not re-validate them, and yamabiko rejects these combinations.
+    const transport = q("transport").value, look = q("look").value;
+    if (look && !q("sni").value.trim()) return fail(`look=${look} 需要 sni 伪装域名`);
+    if (look === "quic" && !["udp", "faketcp-auto", "auto"].includes(transport))
+      return fail(`look=quic 与 transport=${transport} 不兼容`);
+    if (look === "tls" && !["tcp", "faketcp", "auto"].includes(transport))
+      return fail(`look=tls 与 transport=${transport} 不兼容`);
+    if (q("via").value.trim() && transport === "tcp")
+      return fail("via 中继链承载数据报，不能与 transport=tcp 同时使用");
+    const extra = {};
+    for (const line of q("extra").value.split("\n")) {
+      if (!line.trim()) continue;
+      const i = line.indexOf("=");
+      if (i < 1) return fail("extra 每行应为 key=value");
+      extra[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    }
+    const adv = { ...a, paths, fecTarget, fecGen,
+      fecEnabled: q("fecEnabled").checked, fecHarq: q("fecHarq").checked,
+      fecMin: fecMin === 0 ? null : fecMin,
+      keepalive, hop: q("hop").value.trim() || null,
+      mtu, tunMtu,
+      maxRate: q("maxRate").value.trim() || null,
+      connWindow: q("connWindow").value.trim() || null,
+      reorderHold: q("reorderHold").value.trim() || null,
+      window: q("window").value.trim() || null,
+      policy: q("policy").value.trim() || null,
+      reorder: q("reorder").checked, calibrate: q("calibrate").checked,
+      pmtu: q("pmtu").checked, streamsTcp: q("streamsTcp").checked,
+      streamsUdp: q("streamsUdp").checked, ccEnabled: q("ccEnabled").checked,
+      rawToml: q("rawToml").value.trim() || null, extra };
+    const body = { ...n, name: q("name").value.trim(), server: q("server").value.trim(),
+      password: q("password").value || "••••••••",
+      transport, look, sni: q("sni").value.trim(),
+      // look replaces obfs and prefix=none means obfs off (link-parser
+      // semantics); normalise so render/export stay consistent.
+      obfs: q("obfs").checked && !look && q("obfsPrefix").value !== "none",
+      obfsPrefix: q("obfsPrefix").value, via: q("via").value.trim(),
+      ip: q("ip").value.trim(), enabled: q("enabled").checked,
+      advanced: adv, injectGroups: [...checkedGroups] };
+    saveBtn.disabled = true;
+    try {
+      await api(`/api/v1/tsubasa/nodes/${id}`, { method: "PUT", body });
+      close(); toast("已保存"); refreshState();
+    } catch (e) { saveBtn.disabled = false; fail(e.message); }
+  };
 }
 function editProxy(id) {
   const n = state.proxyNodes.find(x => x.id === id); if (!n) return;
@@ -594,13 +777,13 @@ function paintGroups() {
   });
 }
 function renderSubs() {
-  $("#subscriptions").innerHTML = state.subscriptions.length ? `<table>
+  $("#subscriptions").innerHTML = state.subscriptions.length ? `<div class="table-scroll"><table>
     <tr><th>名称</th><th>类型</th><th>地址</th><th>更新</th><th></th></tr>
-    ${state.subscriptions.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.kind)}</td>
-      <td class="muted">${esc(s.url)}</td>
-      <td>${s.lastUpdatedUnix ? new Date(s.lastUpdatedUnix * 1000).toLocaleString() : "—"}</td>
+    ${state.subscriptions.map(s => `<tr><td>${esc(s.name)}</td><td data-label="类型">${esc(s.kind)}</td>
+      <td class="muted" data-label="地址">${esc(s.url)}</td>
+      <td data-label="更新">${s.lastUpdatedUnix ? new Date(s.lastUpdatedUnix * 1000).toLocaleString() : "—"}</td>
       <td><button data-refresh-sub="${esc(s.id)}">更新</button>
-          <button data-del-sub="${esc(s.id)}">删除</button></td></tr>`).join("")}</table>`
+          <button data-del-sub="${esc(s.id)}">删除</button></td></tr>`).join("")}</table></div>`
     : `<p class="muted">暂无订阅。</p>`;
   $$("[data-del-sub]").forEach(b => b.onclick = () => del(`/api/v1/subscriptions/${b.dataset.delSub}`));
   $$("[data-refresh-sub]").forEach(b => b.onclick = async () => {
@@ -614,23 +797,23 @@ function renderSubs() {
 function renderProfiles() {
   const el = $("#profiles"); if (!el || !state) return;
   const list = state.profiles || [];
-  el.innerHTML = list.length ? `<table>
+  el.innerHTML = list.length ? `<div class="table-scroll"><table>
     <tr><th>文件</th><th>内容</th><th>状态</th><th></th></tr>
     ${list.map(p => {
       const s = p.summary || {};
       const active = state.activeProfileId === p.id;
       return `<tr><td><b>${esc(p.name)}</b><br><span class="muted">${esc(p.filename)} · ${esc(p.source)}</span></td>
-        <td>${s.proxyCount ?? "?"} 节点 · ${(s.groups || []).length} 策略组 ·
+        <td data-label="内容">${s.proxyCount ?? "?"} 节点 · ${(s.groups || []).length} 策略组 ·
             ${(s.providers || []).length} 订阅 provider · ${s.ruleCount ?? "?"} 规则
             ${(s.warnings || []).map(w => `<br><span class="muted">⚠ ${esc(w)}</span>`).join("")}</td>
-        <td>${active ? '<span class="badge tsu">已激活</span>' : "未激活"}</td>
+        <td data-label="状态">${active ? '<span class="badge tsu">已激活</span>' : "未激活"}</td>
         <td>${active
           ? `<button data-deactivate-profile>停用</button>`
           : `<button data-activate-profile="${esc(p.id)}">激活</button>`}
           ${p.url ? `<button data-refresh-profile="${esc(p.id)}">更新</button>` : ""}
           <button data-edit-profile="${esc(p.id)}">编辑注入组</button>
           <button data-del-profile="${esc(p.id)}">删除</button></td></tr>`;
-    }).join("")}</table>`
+    }).join("")}</table></div>`
     : `<p class="muted">还没有 YAML 配置文件。上传你的 mihomo/Concord YAML 后激活即可。</p>`;
   $$("[data-activate-profile]").forEach(b => b.onclick = async () => {
     try { await api(`/api/v1/profiles/${b.dataset.activateProfile}/activate`,
@@ -786,10 +969,15 @@ $("#save-dns").onclick = async () => {
 const saveSettings = async () => {
   const numIds = ["#set-adaptive-idle-paths", "#set-adaptive-busy-paths",
     "#set-adaptive-idle-mins", "#set-adaptive-busy-secs", "#set-adaptive-busy-kbps",
-    "#set-adaptive-busy-conns", "#set-adaptive-cooldown", "#set-idle-sleep"];
+    "#set-adaptive-busy-conns", "#set-adaptive-cooldown", "#set-idle-sleep",
+    "#set-yamabiko-threads"];
   if (numIds.some(id => $(id).value.trim() === ""
       || !Number.isInteger(Number($(id).value)))) {
-    toast("自适应 paths / 空闲回收参数必须是整数，不能留空"); return;
+    toast("自适应 paths / 空闲回收 / 线程数参数必须是整数，不能留空"); return;
+  }
+  const threads = Number($("#set-yamabiko-threads").value);
+  if (threads < 0 || threads > 64) {
+    toast("yamabiko 线程数必须在 0-64（0=不限制）"); return;
   }
   const settings = { ...state.settings, tunEnable: $("#set-tun").checked,
     lanGateway: $("#set-gateway").checked, chinaDirect: $("#set-cn").checked,
@@ -802,7 +990,8 @@ const saveSettings = async () => {
     adaptiveBusyKbps: Number($("#set-adaptive-busy-kbps").value),
     adaptiveBusyConns: Number($("#set-adaptive-busy-conns").value),
     adaptiveCooldownSecs: Number($("#set-adaptive-cooldown").value),
-    yamabikoIdleSleepMins: Number($("#set-idle-sleep").value) };
+    yamabikoIdleSleepMins: Number($("#set-idle-sleep").value),
+    yamabikoThreads: threads };
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
     toast("设置已保存"); await refreshState(); refreshMetrics(); } catch (e) { toast(e.message); }
 };

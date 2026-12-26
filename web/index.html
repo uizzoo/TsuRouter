@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>TsuRouter</title>
 <link rel="stylesheet" href="/app.css">
 </head>
@@ -56,7 +56,7 @@
       <div class="toolbar dash-toolbar">
         <button id="dash-edit">编辑布局</button>
         <button id="dash-reset" class="hidden">恢复默认布局</button>
-        <span class="muted hidden" id="dash-edit-hint">拖动卡片或用 ↑↓ 排序，选宽度，隐藏的卡片在编辑模式下可恢复</span>
+        <span class="muted hidden" id="dash-edit-hint">拖动卡片或用 ↑↓ 排序，宽/高各选 S/M/L 固定尺寸，隐藏的卡片在编辑模式下可恢复</span>
       </div>
       <div class="grid cards dashboard-grid" id="dashboard-grid">
         <div class="card" data-card="traffic" data-title="实时流量"><h3>实时流量</h3><canvas id="chart" width="720" height="220"></canvas>
@@ -173,8 +173,9 @@
             <label>忙连接数阈值 <input id="set-adaptive-busy-conns" type="number" min="1"></label>
             <label>切换冷却秒 <input id="set-adaptive-cooldown" type="number" min="0" max="86400"></label>
             <label>tsubasa 空闲回收分钟（0=永不休眠） <input id="set-idle-sleep" type="number" min="0" max="1440"></label>
+            <label>yamabiko 线程数（限制降 CPU，默认 2，0=不限制） <input id="set-yamabiko-threads" type="number" min="0" max="64"></label>
           </div>
-          <p class="muted">保存后约 10 秒内生效，不用重启。服务器探活间隔与 FEC 在节点「编辑」里改（keepalive 默认 15s，fec.min 空=自适应）；有流量时每条路径约 0.1 秒的探测是 yamabiko 内核内部行为，不受此设置影响。</p>
+          <p class="muted">保存后约 10 秒内生效，不用重启；线程数改后自动重启运行中的 yamabiko 节点生效，睡眠节点下次唤醒生效。服务器探活间隔与 FEC 在节点「编辑」里改（keepalive 默认 15s，fec.min 空=自适应）；有流量时每条路径约 0.1 秒的探测是 yamabiko 内核内部行为，不受此设置影响。</p>
           <button class="primary" id="save-tsubasa-settings">保存 tsubasa 设置</button></div>
         <div class="card"><h3>诊断</h3><pre id="diagnostics" class="pre"></pre>
           <button id="refresh-diag">重新检测</button></div>
