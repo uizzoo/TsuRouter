@@ -600,6 +600,13 @@ fn copy_touch(from: &mut TcpStream, to: &mut TcpStream, last: &Arc<Mutex<Instant
     }
 }
 
+/// Environment for yamabiko (Go) processes: cap GOMAXPROCS to cut
+/// scheduler/GC CPU on small hosts. 0 = unset (Go default).
+pub fn yamabiko_envs(threads: u32) -> Vec<(String, String)> {
+    if threads == 0 { Vec::new() }
+    else { vec![("GOMAXPROCS".into(), threads.to_string())] }
+}
+
 pub struct CoreManager {
     pub dir: PathBuf,
     pub concord: ManagedProcess,
@@ -630,6 +637,45 @@ impl CoreManager {
             version_cache: HashMap::new() }
     }
     pub fn is_stopped(&self) -> bool { self.stopped }
+    /// Single yamabiko spawn point so every start path (sync, wake,
+    /// adaptive restart, watchdog via start_all) gets the same env.
+    fn spawn_yamabiko(proc: &mut ManagedProcess, state: &AppState,
+                      cfg: &std::path::Path) -> Result<(), String> {
+        let envs = yamabiko_envs(state.settings.yamabiko_threads);
+        let refs: Vec<(&str, &str)> = envs.iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        proc.spawn(&state.settings.yamabiko_bin,
+            &["-config".into(), cfg.to_string_lossy().into_owned()], &refs)
+    }
+    /// Restart only currently-running yamabiko processes (thread-cap
+    /// change). Sleeping nodes pick the new env up on next wake.
+    pub fn restart_running_yamabiko(&mut self, state: &AppState) {
+        if self.stopped { return; }
+        let eps = tsubasa_endpoints(state);
+        for (proc, ep) in self.yamabiko.iter_mut().zip(&eps) {
+            if !proc.running() { continue; }
+            proc.stop();
+            let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
+            match Self::spawn_yamabiko(proc, state, &cfg) {
+                Ok(()) => {
+                    self.sleeping.remove(&ep.node_id);
+                    if let Some(h) = self.config_hashes.get(&ep.node_id) {
+                        self.spawned_hashes.insert(ep.node_id.clone(), *h);
+                    }
+                    proc.logs.push(format!(
+                        "[threads] {} 重启 yamabiko（GOMAXPROCS={}）", ep.name,
+                        if state.settings.yamabiko_threads == 0 {
+                            "不限制".into()
+                        } else { state.settings.yamabiko_threads.to_string() }));
+                }
+                Err(e) => {
+                    proc.last_error = Some(e);
+                    self.sleeping.insert(ep.node_id.clone());
+                    self.spawned_hashes.remove(&ep.node_id);
+                }
+            }
+        }
+    }
     pub fn concord_config_path(&self) -> PathBuf { self.dir.join("concord.yaml") }
     pub fn concord_home(&self) -> PathBuf { self.dir.join("concord-home") }
 
@@ -812,8 +858,7 @@ impl CoreManager {
             // other nodes (missing yamabiko binary would take the
             // whole router down, DIRECT rules included).
             let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
-            match proc.spawn(&state.settings.yamabiko_bin,
-                &["-config".into(), cfg.to_string_lossy().into_owned()], &[]) {
+            match Self::spawn_yamabiko(proc, state, &cfg) {
                 Ok(()) => {
                     self.sleeping.remove(&ep.node_id);
                     if let Some(h) = self.config_hashes.get(&ep.node_id) {
@@ -875,8 +920,7 @@ impl CoreManager {
         self.render_yamabiko_configs(state)?;
         let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
         if let Some(proc) = self.yamabiko.get_mut(i) {
-            proc.spawn(&state.settings.yamabiko_bin,
-                &["-config".into(), cfg.to_string_lossy().into_owned()], &[])?;
+            Self::spawn_yamabiko(proc, state, &cfg)?;
             proc.logs.push(format!("[idle-reclaim] {} 唤醒 yamabiko", ep.name));
         }
         eprintln!("[idle-reclaim] {} wake yamabiko", ep.name);
@@ -1024,8 +1068,7 @@ impl CoreManager {
                 if let Some(proc) = self.yamabiko.get_mut(i) {
                     proc.stop();
                     let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
-                    spawned = proc.spawn(&state.settings.yamabiko_bin,
-                        &["-config".into(), cfg.to_string_lossy().into_owned()], &[]).is_ok();
+                    spawned = Self::spawn_yamabiko(proc, state, &cfg).is_ok();
                     if !spawned {
                         proc.last_error = Some("自适应 paths 重启 yamabiko 失败".into());
                     }
@@ -1328,6 +1371,23 @@ pub fn diagnostics(state: &AppState) -> Value {
 #[cfg(test)]
 mod adaptive_tests {
     use super::*;
+    #[test]
+    fn yamabiko_threads_env_and_default() {
+        assert_eq!(yamabiko_envs(0), Vec::<(String, String)>::new());
+        assert_eq!(yamabiko_envs(2),
+            vec![("GOMAXPROCS".to_string(), "2".to_string())]);
+        assert_eq!(yamabiko_envs(64)[0].1, "64");
+        // Default is 2; old state.json without the field deserializes to 2.
+        assert_eq!(AppState::default().settings.yamabiko_threads, 2);
+        let old: AppState = serde_json::from_value(json!({"settings": {}})).unwrap();
+        assert_eq!(old.settings.yamabiko_threads, 2);
+        // Validation: 0 and 1..=64 ok, above rejected.
+        for (v, ok) in [(0, true), (1, true), (64, true), (65, false)] {
+            let mut st = AppState::default();
+            st.settings.yamabiko_threads = v;
+            assert_eq!(st.validate().is_ok(), ok, "threads={v}");
+        }
+    }
     #[test]
     fn normalize_paths_shapes() {
         let c = json!({"paths": [

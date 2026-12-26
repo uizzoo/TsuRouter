@@ -893,8 +893,15 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             Ok(json!({"ok": true}))
         }
         ("PUT", ["settings"]) => {
-            let settings: RouterSettings = serde_json::from_value(body.clone())
+            let mut settings: RouterSettings = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
+            // Old clients don't send yamabikoThreads; serde would fill
+            // the default (2) and clobber a saved 0/4. Keep current.
+            if body.get("yamabikoThreads").is_none() {
+                settings.yamabiko_threads = state.settings.yamabiko_threads;
+            }
+            let threads_changed =
+                state.settings.yamabiko_threads != settings.yamabiko_threads;
             let controller_changed =
                 state.settings.concord_controller != settings.concord_controller;
             // Adaptive-paths-only changes apply live (next watchdog tick);
@@ -909,6 +916,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             normalized.adaptive_busy_conns = state.settings.adaptive_busy_conns;
             normalized.adaptive_cooldown_secs = state.settings.adaptive_cooldown_secs;
             normalized.yamabiko_idle_sleep_mins = state.settings.yamabiko_idle_sleep_mins;
+            normalized.yamabiko_threads = state.settings.yamabiko_threads;
             let adaptive_only = normalized == state.settings;
             app.store.update(|s| { s.settings = settings; Ok(()) }).map_err(bad)?;
             if adaptive_only {
@@ -919,6 +927,12 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 let _ = app.cores.lock().unwrap().restart_concord(&fresh);
             } else {
                 let _ = app.reload_cores();
+            }
+            if threads_changed {
+                // GOMAXPROCS is read at process start: restart running
+                // yamabiko now; sleeping nodes get it on next wake.
+                let fresh = app.store.snapshot();
+                app.cores.lock().unwrap().restart_running_yamabiko(&fresh);
             }
             Ok(json!({"ok": true}))
         }

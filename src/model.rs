@@ -230,6 +230,9 @@ pub struct RouterSettings {
     pub auto_start_cores: bool,
     /// Idle minutes before a tsubasa node's yamabiko sleeps (0 = never).
     pub yamabiko_idle_sleep_mins: u32,
+    /// GOMAXPROCS for yamabiko processes (Go thread cap, lowers CPU on
+    /// small hosts). 0 = unset, Go default (visible CPU count).
+    pub yamabiko_threads: u32,
     /// Adaptive paths: idle/low-traffic tsubasa nodes drop to paths=1
     /// (yamabiko restart), sustained traffic restores configured paths.
     pub adaptive_paths: bool,
@@ -275,6 +278,7 @@ impl Default for RouterSettings {
         yamabiko_bin: "/usr/lib/tsurouter/bin/yamabiko".into(),
         concord_controller: "0.0.0.0:19090".into(), panel_enabled: true,
         yamabiko_port_base: 21000, auto_start_cores: true, yamabiko_idle_sleep_mins: 10,
+        yamabiko_threads: 2,
         adaptive_paths: true, adaptive_idle_paths: 1, adaptive_busy_paths: 0,
         adaptive_idle_mins: 5, adaptive_busy_secs: 30, adaptive_busy_kbps: 256,
         adaptive_busy_conns: 4, adaptive_cooldown_secs: 120,
@@ -346,6 +350,9 @@ impl AppState {
         }
         if st.yamabiko_idle_sleep_mins > 1440 {
             return Err("空闲回收分钟必须在 0-1440（0=永不休眠）".into());
+        }
+        if st.yamabiko_threads > 64 {
+            return Err("yamabiko 线程数必须在 0-64（0=不限制）".into());
         }
         // 4 ports per enabled tsubasa node from yamabiko_port_base.
         let enabled = self.tsubasa_nodes.iter().filter(|n| n.enabled).count() as u32;
