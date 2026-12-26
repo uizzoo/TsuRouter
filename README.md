@@ -8,6 +8,16 @@
 > 日常选节点/看连接/测延迟用 zashboard；TsuRouter 面板只负责导入 tsubasa
 > 节点与管理 YAML 配置，可随时关闭裸核运行，SSH 里也有交互菜单。
 
+## 截图
+
+> 截图为演示数据（example 域名），非真实节点。
+
+![概览与 tsubasa paths 实时](docs/screenshots/overview.png)
+
+![策略组](docs/screenshots/groups.png)
+
+<img src="docs/screenshots/nodes-mobile.png" alt="节点页（手机端）" width="360">
+
 ## 架构（一句话）
 
 **单一透明代理入口**：只有 Concord 创建 TUN 并做规则/DNS 分流。每个
