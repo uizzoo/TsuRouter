@@ -22,14 +22,17 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.add("hidden"), 4200);
 }
 async function api(path, opts = {}) {
-  const ctrl = opts.timeoutMs ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs) : null;
+  // Default timeout: a network black hole must not hang login/save
+  // forever. Long operations (core update, subscription fetch)
+  // pass an explicit larger timeoutMs.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 30000);
   try {
     const res = await fetch(path, {
       method: opts.method || "GET",
       headers: { "Content-Type": "application/json", "X-TsuRouter": "1" },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
-      signal: ctrl?.signal,
+      signal: ctrl.signal,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -45,8 +48,11 @@ async function api(path, opts = {}) {
       toast("已保存，但核心重载失败：" + data.reloadError);
     }
     return data;
+  } catch (e) {
+    if (e.name === "AbortError") throw new Error("请求超时，请检查网络后重试");
+    throw e;
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 window.addEventListener("unhandledrejection", e => {
@@ -55,7 +61,8 @@ window.addEventListener("unhandledrejection", e => {
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtRate(n) {
-  if (!n) return "0 B/s";
+  n = Number(n);
+  if (!Number.isFinite(n) || n <= 0) return "0 B/s";
   const u = ["B/s", "KB/s", "MB/s", "GB/s"]; let i = 0;
   while (n >= 1024 && i < 3) { n /= 1024; i++; }
   return n.toFixed(i ? 1 : 0) + " " + u[i];
@@ -217,6 +224,8 @@ function applyRole(r) {
   // Read-only account: disable editing inputs (filters stay usable).
   // Always write the flag both ways: a viewer -> admin role change
   // (refreshState re-applies the role) must re-enable the inputs.
+  const checkBtn = $("#check-cores");
+  if (checkBtn) checkBtn.classList.toggle("hidden", r !== "admin");
   $$("#view-rules input, #view-rules textarea, #view-rules select," +
      "#view-system input, #view-system textarea," +
      "#view-subscriptions input, #view-subscriptions textarea," +
@@ -311,6 +320,7 @@ async function refreshMetrics() {
   metricsInFlight = true;
   try {
     const m = await api("/api/v1/metrics", { timeoutMs: 5000 });
+    if (!validMetrics(m)) return;
     // If the WS reconnected while this poll was in flight, its frame
     // is newer; don't overwrite it with the stale HTTP snapshot.
     if (!wsConnected) onMetrics(m);
@@ -328,6 +338,18 @@ function renderMetricsPlaceholder() {
   if (chart) chart.getContext("2d").clearRect(0, 0, chart.width, chart.height);
   renderCores();       // null-metrics branch paints the placeholders
   renderConnections(); // ditto
+}
+let lastBadFrameToast = 0;
+function validMetrics(m) {
+  if (!m || typeof m !== "object" || Array.isArray(m)) return false;
+  for (const k of ["downloadRate", "uploadRate", "downloadTotal",
+                   "uploadTotal", "connectionCount"]) {
+    if (!Number.isFinite(Number(m[k]))) return false;
+  }
+  if (m.connections != null && !Array.isArray(m.connections)) return false;
+  if (m.cores != null && (typeof m.cores !== "object" || Array.isArray(m.cores)))
+    return false;
+  return true;
 }
 let wsBackoffMs = 1000;
 let wsConnected = false; // true only once frames actually arrive
@@ -352,9 +374,22 @@ function connectWs() {
     if (currentWs !== ws) return;
     try {
       const m = JSON.parse(e.data);
+      if (!validMetrics(m)) throw new Error("bad metrics frame");
       wsConnected = true;
       onMetrics(m);
-    } catch {}
+    } catch {
+      // A malformed frame must not mark the WS connected (that
+      // disables polling takeover and freezes the UI on stale
+      // data) nor pollute history with NaN. Fall back to polling
+      // and surface it once.
+      wsConnected = false;
+      const now = Date.now();
+      if (now - lastBadFrameToast > 30000) {
+        lastBadFrameToast = now;
+        toast("实时数据格式异常，已切换轮询");
+      }
+      refreshMetrics();
+    }
   };
   ws.onerror = () => { try { ws.close(); } catch {} }; // onclose follows
   ws.onclose = () => {
@@ -400,7 +435,8 @@ function onMetrics(m) {
   $("#conn-count").textContent = `${m.connectionCount} 连接`;
   $("#traffic-total").textContent =
     `累计 ↓ ${fmtBytes(m.downloadTotal)} · ↑ ${fmtBytes(m.uploadTotal)}`;
-  history.down.push(m.downloadRate); history.up.push(m.uploadRate);
+  history.down.push(Number(m.downloadRate) || 0);
+  history.up.push(Number(m.uploadRate) || 0);
   if (history.down.length > 60) { history.down.shift(); history.up.shift(); }
   // Avoid rebuilding hidden views' DOM every second; they render on
   // navigation instead. Sidebar core status stays live (cheap text).
@@ -453,7 +489,10 @@ function renderCores() {
   $("#core-detail").innerHTML = `
     <p>Concord：<span class="badge">${conc.running ? "running" : "stopped"}</span>
     ${conc.pid ? `PID ${esc(conc.pid)}` : ""} ${conc.lastError ? `<span class="error">${esc(conc.lastError)}</span>` : ""}</p>
-    <p class="muted">yamabiko：${esc(cores.yamabikoVersion || "未检测到二进制")}</p>`;
+    <p class="muted">yamabiko：${esc(cores.yamabikoVersion || "未检测到二进制")}</p>
+    ${cores.lastStartError ? `<p class="error">核心启动失败（自动重试中）：${esc(cores.lastStartError)}</p>` : ""}
+    ${(metrics.antiLoopMissing || []).length
+      ? `<p class="error">⚠ 防回环规则缺失（服务器域名解析失败）：${metrics.antiLoopMissing.map(esc).join("、")}，后台每 30 秒重试解析</p>` : ""}`;
   const rows = (cores.tsubasa || []).map(n => {
     const m = n.metrics || {};
     return `<tr><td><span class="badge tsu">tsubasa</span> ${esc(n.name)}</td>
@@ -467,7 +506,7 @@ function renderCores() {
           ? ` <span class="muted">${esc(n.adaptivePaths.reason)}</span>` : "") : "—"}</td></tr>`;
   }).join("");
   $("#tsubasa-detail").innerHTML = rows
-    ? `<div class="table-scroll"><table><tr><th>节点</th><th>状态</th><th>RTT</th><th>残余丢包</th><th>FEC 补回</th><th>带宽估计</th><th>paths 当前/配置</th></tr>${rows}</table></div>`
+    ? `<div class="table-scroll"><table><thead><tr><th scope="col">节点</th><th scope="col">状态</th><th scope="col">RTT</th><th scope="col">残余丢包</th><th scope="col">FEC 补回</th><th scope="col">带宽估计</th><th scope="col">paths 当前/配置</th></tr></thead>${rows}</table></div>`
     : `<p class="muted">还没有 tsubasa 节点，导入一条 tsubasa:// 链接试试。</p>`;
   const pct = v => v == null ? "—" : (Number(v) * 100).toFixed(2) + "%";
   const lossCls = v => v == null ? "" : v >= 0.05 ? "bad" : v >= 0.01 ? "warn" : "good";
@@ -522,7 +561,7 @@ function renderConnections() {
   }
   const list = metrics.connections || [];
   $("#connections").innerHTML = list.length ? `<div class="table-scroll"><table>
-    <tr><th>目标</th><th>链路</th><th>规则</th><th>↓/↑</th><th></th></tr>
+    <thead><tr><th scope="col">目标</th><th scope="col">链路</th><th scope="col">规则</th><th scope="col">↓/↑</th><th scope="col"></th></tr></thead>
     ${list.slice(0, 200).map(c => `<tr>
       <td>${esc(c.metadata?.host || c.metadata?.destinationIP || "")}:${esc(c.metadata?.destinationPort || "")}</td>
       <td data-label="链路">${esc((c.chains || []).join(" → "))}</td><td data-label="规则">${esc(c.rule || "")}</td>
@@ -618,7 +657,7 @@ function nodeTable(nodes, kind) {
         ${isAdmin() ? `<button data-toggle-${kind}="${esc(n.id)}">${n.enabled ? "禁用" : "启用"}</button>
         <button data-edit-${kind}="${esc(n.id)}">编辑</button>
         <button data-del-${kind}="${esc(n.id)}">删除</button>` : ""}</td></tr>`).join("");
-  return rows ? `<div class="table-scroll"><table><tr><th>名称</th><th>服务器</th><th>协议</th><th>状态</th><th></th></tr>${rows}</table></div>`
+  return rows ? `<div class="table-scroll"><table><thead><tr><th scope="col">名称</th><th scope="col">服务器</th><th scope="col">协议</th><th scope="col">状态</th><th scope="col"></th></tr></thead>${rows}</table></div>`
     : `<p class="muted">暂无节点。</p>`;
 }
 function renderNodes() {
@@ -679,7 +718,7 @@ function pickGroups(title, selected, extraGroups) {
     for (const g of sel) if (!groups.some(x => x.name === g)) groups.push({ name: g, src: "不存在" });
     const overlay = document.createElement("div");
     overlay.className = "picker-overlay";
-    overlay.innerHTML = `<div class="picker card">
+    overlay.innerHTML = `<div class="picker card" role="dialog" aria-modal="true" aria-label="${esc(title)}">
       <h3>${esc(title)}</h3>
       <p class="muted">勾选要注入的策略组；全部不勾 = 自动（主选择组）。</p>
       <input type="search" placeholder="搜索策略组…" class="picker-search">
@@ -701,13 +740,35 @@ function pickGroups(title, selected, extraGroups) {
     };
     paint("");
     overlay.querySelector(".picker-search").oninput = e => paint(e.target.value);
-    const done = v => { overlay.remove(); resolve(v); };
+    const prevFocus = document.activeElement;
+    const done = v => {
+      document.removeEventListener("keydown", onKey, true);
+      overlay.remove(); prevFocus?.focus?.(); resolve(v);
+    };
+    const onKey = e => {
+      if (e.key === "Escape") { e.preventDefault(); done(null); }
+      if (e.key === "Tab") trapTab(e, overlay);
+    };
+    document.addEventListener("keydown", onKey, true);
+    overlay.querySelector(".picker-search")?.focus();
     overlay.querySelector(".picker-ok").onclick = () => done([...sel]);
     overlay.querySelector(".picker-auto").onclick = () => done([]);
     overlay.querySelector(".picker-cancel").onclick = () => done(null);
   });
 }
 
+function trapTab(e, root) {
+  const els = [...root.querySelectorAll(
+    "button, input, select, textarea, [tabindex]")]
+    .filter(el => !el.disabled && el.offsetParent !== null);
+  if (!els.length) return;
+  const first = els[0], last = els[els.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault(); last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault(); first.focus();
+  }
+}
 function editTsubasa(id) {
   const n = state.tsubasaNodes.find(x => x.id === id); if (!n) return;
   const a = n.advanced || {};
@@ -797,7 +858,17 @@ function editTsubasa(id) {
   };
   paintGroups("");
   overlay.querySelector(".picker-search").oninput = e => paintGroups(e.target.value);
-  const close = () => overlay.remove();
+  const prevFocus = document.activeElement;
+  const close = () => {
+    document.removeEventListener("keydown", onKey, true);
+    overlay.remove(); prevFocus?.focus?.();
+  };
+  const onKey = e => {
+    if (e.key === "Escape") { e.preventDefault(); close(); }
+    if (e.key === "Tab") trapTab(e, overlay);
+  };
+  document.addEventListener("keydown", onKey, true);
+  overlay.querySelector("input")?.focus();
   overlay.querySelector(".node-edit-cancel").onclick = close;
   // No backdrop-click close: this is a long form (bottom sheet on
   // phones) and an accidental tap outside would discard every edit.
@@ -926,15 +997,19 @@ function setGroupCollapsedDom(card, collapsed) {
     if (chev) chev.textContent = collapsed ? "▸" : "▾";
   }
 }
+let groupsSeq = 0;
 async function renderGroups() {
   if (!state) return;
+  const seq = ++groupsSeq;
   // Live groups from Concord controller (includes YAML profile groups and
   // subscription provider nodes), then manually defined groups.
   try {
     const r = await api("/api/v1/proxies");
+    if (seq !== groupsSeq) return; // stale response, newer fetch won
     const proxies = r.proxies || {};
     lastLiveGroups = Object.values(proxies).filter(p => Array.isArray(p.all));
   } catch (e) {
+    if (seq !== groupsSeq) return;
     lastLiveGroups = { error: e.message };
   }
   paintGroups();
@@ -1017,8 +1092,7 @@ function paintGroups() {
   });
 }
 function renderSubs() {
-  $("#subscriptions").innerHTML = state.subscriptions.length ? `<div class="table-scroll"><table>
-    <tr><th>名称</th><th>类型</th><th>地址</th><th>更新</th><th></th></tr>
+  $("#subscriptions").innerHTML = state.subscriptions.length ? `<div class="table-scroll"><table><thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">地址</th><th scope="col">更新</th><th scope="col"></th></tr></thead>
     ${state.subscriptions.map(s => `<tr><td>${esc(s.name)}</td><td data-label="类型">${esc(s.kind)}</td>
       <td class="muted" data-label="地址">${esc(s.url)}</td>
       <td data-label="更新">${s.lastUpdatedUnix ? new Date(s.lastUpdatedUnix * 1000).toLocaleString() : "—"}</td>
@@ -1028,7 +1102,7 @@ function renderSubs() {
   $$("[data-del-sub]").forEach(b => b.onclick = () => del(`/api/v1/subscriptions/${encodeURIComponent(b.dataset.delSub)}`));
   $$("[data-refresh-sub]").forEach(b => b.onclick = async () => {
     b.textContent = "更新中…";
-    try { await api(`/api/v1/subscriptions/${encodeURIComponent(b.dataset.refreshSub)}/refresh`, { method: "POST", body: {} });
+    try { await api(`/api/v1/subscriptions/${encodeURIComponent(b.dataset.refreshSub)}/refresh`, { method: "POST", body: {}, timeoutMs: 120000 });
       toast("订阅已更新"); refreshState();
     } catch (e) { toast(e.message); b.textContent = "更新"; }
   });
@@ -1037,8 +1111,7 @@ function renderSubs() {
 function renderProfiles() {
   const el = $("#profiles"); if (!el || !state) return;
   const list = state.profiles || [];
-  el.innerHTML = list.length ? `<div class="table-scroll"><table>
-    <tr><th>文件</th><th>内容</th><th>状态</th><th></th></tr>
+  el.innerHTML = list.length ? `<div class="table-scroll"><table><thead><tr><th scope="col">文件</th><th scope="col">内容</th><th scope="col">状态</th><th scope="col"></th></tr></thead>
     ${list.map(p => {
       const s = p.summary || {};
       const active = state.activeProfileId === p.id;
@@ -1070,7 +1143,7 @@ function renderProfiles() {
   $$("[data-refresh-profile]").forEach(b => b.onclick = async () => {
     b.textContent = "更新中…";
     try { await api(`/api/v1/profiles/${encodeURIComponent(b.dataset.refreshProfile)}/refresh`,
-        { method: "POST", body: {} });
+        { method: "POST", body: {}, timeoutMs: 120000 });
       toast("YAML 订阅已更新"); refreshState(); }
     catch (e) { toast(e.message); b.textContent = "更新"; }
   });
@@ -1090,7 +1163,7 @@ function renderProfiles() {
   });
 }
 async function importProfile(body) {
-  const r = await api("/api/v1/profiles", { method: "POST", body: { ...body, activate: true } });
+  const r = await api("/api/v1/profiles", { method: "POST", body: { ...body, activate: true }, timeoutMs: 120000 });
   const s = r.summary || {};
   toast(`YAML 已激活：${s.proxyCount ?? "?"} 节点 · ${(s.groups || []).length} 策略组 · ${s.ruleCount ?? "?"} 规则`);
   refreshState();
@@ -1148,6 +1221,10 @@ async function loadLogs() {
 }
 async function loadCores() {
   const box = $("#core-list");
+  if (!isAdmin()) {
+    box.innerHTML = '<p class="muted">内核更新检查仅管理员可用。</p>';
+    return;
+  }
   box.innerHTML = '<p class="muted">正在检查官方最新版…</p>';
   try {
     const r = await api("/api/v1/cores/check");
@@ -1164,7 +1241,7 @@ async function loadCores() {
       b.disabled = true; b.textContent = "下载更新中…";
       try {
         const r = await api(`/api/v1/cores/update/${encodeURIComponent(b.dataset.coreUpdate)}`,
-          { method: "POST", body: {} });
+          { method: "POST", body: {}, timeoutMs: 600000 });
         toast(r.alreadyCurrent ? "已是最新版" : `已更新到 ${r.version} 并重启内核`);
         loadCores(); loadDiag(); refreshState();
       } catch (e) { toast(e.message); b.disabled = false; b.textContent = "重试更新"; }
