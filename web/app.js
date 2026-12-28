@@ -2,22 +2,56 @@
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 let state = null, metrics = null, setupRequired = false;
+let role = null, appShown = false;
+const isAdmin = () => role === "admin";
 const history = { down: [], up: [] };
 
+let toastTimer = null;
 function toast(msg) {
-  const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden");
-  setTimeout(() => t.classList.add("hidden"), 3200);
+  const t = $("#toast");
+  // Append instead of overwriting when a message is still showing,
+  // so e.g. a reloadError warning is not clobbered by the success
+  // toast that immediately follows it.
+  if (!t.classList.contains("hidden") && t.textContent
+      && !t.textContent.includes(msg)
+      && (t.textContent.includes("失败") || msg.includes("失败"))) {
+    msg = t.textContent + "；" + msg;
+  }
+  t.textContent = msg; t.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), 4200);
 }
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    method: opts.method || "GET",
-    headers: { "Content-Type": "application/json", "X-TsuRouter": "1" },
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  const ctrl = opts.timeoutMs ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs) : null;
+  try {
+    const res = await fetch(path, {
+      method: opts.method || "GET",
+      headers: { "Content-Type": "application/json", "X-TsuRouter": "1" },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: ctrl?.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      // Session expired / password changed / restored elsewhere:
+      // back to the login screen instead of a frozen half-live UI.
+      if (res.status === 401 && appShown) location.reload();
+      throw err;
+    }
+    // Saved-but-core-reload-failed is reported on the success body.
+    if (data && data.reloadError) {
+      toast("已保存，但核心重载失败：" + data.reloadError);
+    }
+    return data;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
+window.addEventListener("unhandledrejection", e => {
+  if (e.reason?.message) toast(e.reason.message);
+});
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function fmtRate(n) {
@@ -177,11 +211,23 @@ function initDashboardLayout() {
 }
 
 
+function applyRole(r) {
+  role = r;
+  document.body.classList.toggle("viewer", r !== "admin");
+  // Read-only account: disable editing inputs (filters stay usable).
+  // Always write the flag both ways: a viewer -> admin role change
+  // (refreshState re-applies the role) must re-enable the inputs.
+  $$("#view-rules input, #view-rules textarea, #view-rules select," +
+     "#view-system input, #view-system textarea," +
+     "#view-subscriptions input, #view-subscriptions textarea," +
+     "#import-text").forEach(el => { el.disabled = r !== "admin"; });
+}
 async function boot() {
   const health = await api("/api/v1/health");
   setupRequired = health.setupRequired;
   try {
-    await api("/api/v1/auth/me");
+    const me = await api("/api/v1/auth/me");
+    applyRole(me.role);
     showApp();
   } catch {
     $("#login").classList.remove("hidden");
@@ -193,37 +239,159 @@ async function boot() {
 }
 $("#login-form").addEventListener("submit", async e => {
   e.preventDefault();
+  const btn = $("#login-btn");
+  if (btn.disabled) return; // double-click / double-submit guard
+  btn.disabled = true;
   const password = $("#login-password").value;
   try {
-    if (setupRequired) await api("/api/v1/auth/setup", { method: "POST", body: { password } });
-    await api("/api/v1/auth/login", { method: "POST", body: { password } });
+    if (setupRequired) {
+      try {
+        await api("/api/v1/auth/setup", { method: "POST", body: { password } });
+      } catch (e) {
+        // 409 = already initialised (e.g. setup succeeded but the
+        // login after it failed, or another tab won the race):
+        // fall through to a plain login instead of retrying setup.
+        if (e.status !== 409) throw e;
+      }
+      setupRequired = false;
+      $("#login-hint").textContent = "一体化旁路由管理面板";
+      $("#login-btn").textContent = "登录";
+    }
+    const r = await api("/api/v1/auth/login", { method: "POST", body: { password } });
+    applyRole(r.role);
     $("#login").classList.add("hidden");
     showApp();
-  } catch (err) { $("#login-error").textContent = err.message; }
+  } catch (err) {
+    $("#login-error").textContent = err.message;
+    btn.disabled = false;
+  }
 });
 $("#logout").onclick = async () => {
   await api("/api/v1/auth/logout", { method: "POST", body: {} }).catch(() => {});
   location.reload();
 };
 
+let liveStarted = false;
 async function showApp() {
+  appShown = true;
   $("#app").classList.remove("hidden");
-  await refreshState();
-  connectWs();
-  setInterval(() => { if (!metrics) refreshMetrics(); }, 3000);
+  try {
+    await refreshState();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    // Even if the first state load failed, start the live feed:
+    // WS frames / polling keep the top bar and cores current and
+    // the user can retry from a live UI instead of a frozen one.
+    if (!liveStarted) {
+      liveStarted = true;
+      connectWs();
+      // Polling fallback keyed on the WS connection itself, NOT on
+      // `metrics`: one successful HTTP poll fills `metrics`, which
+      // used to stop polling and freeze the UI on that single frame
+      // while the WS was still down.
+      setInterval(() => { if (!wsConnected) refreshMetrics(); }, 3000);
+      if (!metrics) renderMetricsPlaceholder();
+      refreshMetrics();
+    }
+  }
 }
+let stateSeq = 0;
 async function refreshState() {
-  state = await api("/api/v1/state");
+  const seq = ++stateSeq;
+  const fresh = await api("/api/v1/state");
+  if (seq !== stateSeq) return; // a newer refresh already landed
+  state = fresh;
+  if (fresh.role) applyRole(fresh.role);
   renderAll();
 }
+let metricsInFlight = false;
 async function refreshMetrics() {
-  try { onMetrics(await api("/api/v1/metrics")); } catch {}
+  if (metricsInFlight) return; // polls must not pile up / race each other
+  metricsInFlight = true;
+  try {
+    const m = await api("/api/v1/metrics", { timeoutMs: 5000 });
+    // If the WS reconnected while this poll was in flight, its frame
+    // is newer; don't overwrite it with the stale HTTP snapshot.
+    if (!wsConnected) onMetrics(m);
+  } catch {} finally { metricsInFlight = false; }
 }
+// Top bar zeroed + dashboard/connections placeholders while there is
+// no live metrics frame, instead of leaving the last frame frozen.
+function renderMetricsPlaceholder() {
+  $("#speed-down").textContent = "0 B/s";
+  $("#speed-up").textContent = "0 B/s";
+  $("#conn-count").textContent = "已断开";
+  $("#traffic-total").textContent = "实时数据已断开，等待重连…";
+  $("#core-status").textContent = "核心状态未知（实时连接已断开）";
+  const chart = $("#chart");
+  if (chart) chart.getContext("2d").clearRect(0, 0, chart.width, chart.height);
+  renderCores();       // null-metrics branch paints the placeholders
+  renderConnections(); // ditto
+}
+let wsBackoffMs = 1000;
+let wsConnected = false; // true only once frames actually arrive
+let currentWs = null, wsReconnectTimer = null, wsStableTimer = null;
 function connectWs() {
+  if (currentWs && (currentWs.readyState === WebSocket.CONNECTING
+      || currentWs.readyState === WebSocket.OPEN)) return;
+  clearTimeout(wsReconnectTimer); wsReconnectTimer = null;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/api/v1/ws`);
-  ws.onmessage = e => { try { onMetrics(JSON.parse(e.data)); } catch {} };
-  ws.onclose = () => setTimeout(connectWs, 3000);
+  currentWs = ws;
+  ws.onopen = () => {
+    // Reset the backoff only after the connection has been stable
+    // for 10s; resetting on open/first frame let a flapping server
+    // reconnect at full rate forever.
+    clearTimeout(wsStableTimer);
+    wsStableTimer = setTimeout(() => {
+      if (currentWs === ws && ws.readyState === WebSocket.OPEN) wsBackoffMs = 1000;
+    }, 10000);
+  };
+  ws.onmessage = e => {
+    if (currentWs !== ws) return;
+    try {
+      const m = JSON.parse(e.data);
+      wsConnected = true;
+      onMetrics(m);
+    } catch {}
+  };
+  ws.onerror = () => { try { ws.close(); } catch {} }; // onclose follows
+  ws.onclose = () => {
+    if (currentWs !== ws) return;
+    currentWs = null;
+    wsConnected = false;
+    clearTimeout(wsStableTimer);
+    metrics = null; // drop the frozen frame; placeholders + polling take over
+    renderMetricsPlaceholder();
+    refreshMetrics();
+    // Schedule the reconnect FIRST, then probe: a hung probe must
+    // never stall reconnection (the probe also has its own timeout).
+    const delay = wsBackoffMs + Math.random() * 500;
+    wsBackoffMs = Math.min(wsBackoffMs * 2, 30000);
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = setTimeout(connectWs, delay);
+    probeWsDisconnect();
+  };
+}
+// Browsers hide the handshake HTTP status (close code 1006), so probe
+// explicitly: 401 = session gone -> login screen; 404 / panel:false =
+// panel was switched off (bare-core mode) -> reload onto the bare-core
+// status page. Network errors just let the scheduled reconnect run.
+async function probeWsDisconnect() {
+  const opts = { timeoutMs: 3000 };
+  const [me, health] = await Promise.allSettled([
+    api("/api/v1/auth/me", opts), api("/api/v1/health", opts)]);
+  if (me.status === "rejected"
+      && (me.reason?.status === 401 || me.reason?.status === 404)) {
+    location.reload(); return;
+  }
+  if (health.status === "rejected" && health.reason?.status === 404) {
+    location.reload(); return;
+  }
+  if (health.status === "fulfilled" && health.value?.panel === false) {
+    location.reload();
+  }
 }
 function onMetrics(m) {
   metrics = m;
@@ -234,7 +402,18 @@ function onMetrics(m) {
     `累计 ↓ ${fmtBytes(m.downloadTotal)} · ↑ ${fmtBytes(m.uploadTotal)}`;
   history.down.push(m.downloadRate); history.up.push(m.uploadRate);
   if (history.down.length > 60) { history.down.shift(); history.up.shift(); }
-  drawChart(); renderCores(); renderConnections();
+  // Avoid rebuilding hidden views' DOM every second; they render on
+  // navigation instead. Sidebar core status stays live (cheap text).
+  const conc = m.cores?.concord || {};
+  $("#core-status").textContent =
+    `Concord ${conc.running ? "运行中" : "未运行"}${m.cores?.concordVersion ? " · " + m.cores.concordVersion : ""}`;
+  if (document.hidden) return;
+  if (!$("#view-dashboard").classList.contains("hidden")) {
+    drawChart(); renderCores();
+  }
+  if (!$("#view-connections").classList.contains("hidden")) {
+    renderConnections();
+  }
 }
 function drawChart() {
   const c = $("#chart"); if (!c) return;
@@ -260,14 +439,20 @@ function drawChart() {
   ctx.fillText(`↓ ${fmtRate(history.down.at(-1) || 0)}   ↑ ${fmtRate(history.up.at(-1) || 0)}`, 10, 18);
 }
 function renderCores() {
-  if (!metrics) return;
+  if (!metrics) {
+    const msg = `<p class="muted">实时数据已断开，等待重连…</p>`;
+    $("#core-detail").innerHTML = msg;
+    $("#tsubasa-detail").innerHTML = msg;
+    $("#paths-detail").innerHTML = msg;
+    return;
+  }
   const cores = metrics.cores || {};
   const conc = cores.concord || {};
   $("#core-status").textContent =
     `Concord ${conc.running ? "运行中" : "未运行"}${cores.concordVersion ? " · " + cores.concordVersion : ""}`;
   $("#core-detail").innerHTML = `
     <p>Concord：<span class="badge">${conc.running ? "running" : "stopped"}</span>
-    ${conc.pid ? `PID ${conc.pid}` : ""} ${conc.lastError ? `<span class="error">${esc(conc.lastError)}</span>` : ""}</p>
+    ${conc.pid ? `PID ${esc(conc.pid)}` : ""} ${conc.lastError ? `<span class="error">${esc(conc.lastError)}</span>` : ""}</p>
     <p class="muted">yamabiko：${esc(cores.yamabikoVersion || "未检测到二进制")}</p>`;
   const rows = (cores.tsubasa || []).map(n => {
     const m = n.metrics || {};
@@ -275,9 +460,9 @@ function renderCores() {
       <td data-label="状态">${n.sleeping ? "睡眠中（有流量自动唤醒）" : n.process?.running ? "运行中" : "未运行"}</td>
       <td data-label="RTT">${m.rtt_ms != null ? Number(m.rtt_ms).toFixed(0) + " ms" : "—"}</td>
       <td data-label="残余丢包">${m.loss_pct != null ? Number(m.loss_pct).toFixed(3) + "%" : "—"}</td>
-      <td data-label="FEC 补回">${m.recovered ?? "—"}</td>
+      <td data-label="FEC 补回">${esc(m.recovered ?? "—")}</td>
       <td data-label="带宽估计">${m.btlbw_mbps != null ? Number(m.btlbw_mbps).toFixed(1) + " Mbps" : "—"}</td>
-      <td data-label="paths 当前/配置">${n.adaptivePaths ? `${n.adaptivePaths.currentPaths}/${n.adaptivePaths.configuredPaths}` +
+      <td data-label="paths 当前/配置">${n.adaptivePaths ? `${esc(n.adaptivePaths.currentPaths)}/${esc(n.adaptivePaths.configuredPaths)}` +
         (n.adaptivePaths.reason
           ? ` <span class="muted">${esc(n.adaptivePaths.reason)}</span>` : "") : "—"}</td></tr>`;
   }).join("");
@@ -302,7 +487,7 @@ function renderCores() {
     const head = `<div class="path-node-head">
       <span class="dot ${n.sleeping ? "sleep" : running ? "on" : "off"}"></span>
       <span class="path-node-name">${esc(n.name)}</span>
-      ${running ? `<span class="path-count">${count} / ${ap.configuredPaths ?? "—"} 条</span>` : ""}
+      ${running ? `<span class="path-count">${esc(count)} / ${esc(ap.configuredPaths ?? "—")} 条</span>` : ""}
       <span class="path-node-sub">${n.sleeping ? "睡眠中 · 有流量自动唤醒" : running
         ? esc(ap.reason || "") : "未运行"}</span></div>`;
     if (!running) return `<section class="path-node">${head}</section>`;
@@ -330,7 +515,11 @@ function renderCores() {
     (nodeBlocks || `<p class="muted">还没有 tsubasa 节点。</p>`);
 }
 function renderConnections() {
-  if (!metrics) return;
+  if (!metrics) {
+    $("#connections").innerHTML =
+      `<p class="muted">实时数据已断开，等待重连…</p>`;
+    return;
+  }
   const list = metrics.connections || [];
   $("#connections").innerHTML = list.length ? `<div class="table-scroll"><table>
     <tr><th>目标</th><th>链路</th><th>规则</th><th>↓/↑</th><th></th></tr>
@@ -338,54 +527,97 @@ function renderConnections() {
       <td>${esc(c.metadata?.host || c.metadata?.destinationIP || "")}:${esc(c.metadata?.destinationPort || "")}</td>
       <td data-label="链路">${esc((c.chains || []).join(" → "))}</td><td data-label="规则">${esc(c.rule || "")}</td>
       <td data-label="↓/↑">${fmtBytes(c.download || 0)} / ${fmtBytes(c.upload || 0)}</td>
-      <td><button data-close-conn="${esc(c.id)}">断开</button></td></tr>`).join("")}</table></div>`
+      <td>${isAdmin() ? `<button data-close-conn="${esc(c.id)}">断开</button>` : ""}</td></tr>`).join("")}</table></div>`
     : `<p class="muted">暂无连接（Concord 未运行或无流量）。</p>`;
   $$("[data-close-conn]").forEach(b => b.onclick = async () => {
-    await api(`/api/v1/connections/${b.dataset.closeConn}`, { method: "DELETE" });
-    toast("已断开");
+    try {
+      await api(`/api/v1/connections/${encodeURIComponent(b.dataset.closeConn)}`,
+        { method: "DELETE" });
+      toast("已断开");
+    } catch (e) { toast(e.message); }
   });
 }
 
+// Unsaved-edit protection: fields the user has touched (or is
+// focused on) are not overwritten when renderAll refills the forms
+// after some unrelated refresh. Saving a section clears its fields.
+const FORM_FIELDS = ["rules-text", "dns-mode", "dns-ns", "dns-fallback",
+  "dns-respect", "dns-ipv6", "set-tun", "set-gateway", "set-cn", "set-quic",
+  "set-mode", "set-adaptive-paths", "set-adaptive-idle-paths",
+  "set-adaptive-busy-paths", "set-adaptive-idle-mins",
+  "set-adaptive-busy-secs", "set-adaptive-busy-kbps",
+  "set-adaptive-busy-conns", "set-adaptive-cooldown", "set-idle-sleep",
+  "set-yamabiko-threads", "set-panel", "set-controller"];
+for (const evt of ["input", "change"]) {
+  document.addEventListener(evt, e => {
+    if (FORM_FIELDS.includes(e.target.id)) e.target.dataset.dirty = "1";
+  });
+}
+function fillField(id, prop, value) {
+  const el = $("#" + id);
+  if (!el || el.dataset.dirty || document.activeElement === el) return;
+  el[prop] = value;
+}
+// Snapshot field values at save time; afterwards clear dirty only for
+// fields still holding the saved value, so an edit made while the
+// save was in flight stays dirty and is not overwritten by the
+// refreshState() refill that follows.
+function snapshotFields(ids) {
+  const snap = {};
+  for (const id of ids) {
+    const el = $("#" + id);
+    if (el) snap[id] = el.type === "checkbox" ? el.checked : el.value;
+  }
+  return snap;
+}
+function clearDirtyIfUnchanged(ids, snap) {
+  for (const id of ids) {
+    const el = $("#" + id);
+    if (!el) continue;
+    const cur = el.type === "checkbox" ? el.checked : el.value;
+    if (cur === snap[id]) delete el.dataset.dirty;
+  }
+}
 function renderAll() {
   if (!state) return;
   renderNodes(); renderGroups(); renderSubs(); renderProfiles();
-  $("#rules-text").value = (state.rules || []).join("\n");
-  $("#dns-mode").value = state.dns.enhancedMode;
-  $("#dns-ns").value = (state.dns.nameserver || []).join("\n");
-  $("#dns-fallback").value = (state.dns.fallback || []).join("\n");
-  $("#dns-respect").checked = state.dns.respectRules;
-  $("#dns-ipv6").checked = state.dns.ipv6;
-  $("#set-tun").checked = state.settings.tunEnable;
-  $("#set-gateway").checked = state.settings.lanGateway;
-  $("#set-cn").checked = state.settings.chinaDirect;
-  $("#set-quic").checked = state.settings.blockQuicUdp443;
-  $("#set-mode").value = state.settings.mode;
-  $("#set-adaptive-paths").checked = state.settings.adaptivePaths !== false;
-  $("#set-adaptive-idle-paths").value = state.settings.adaptiveIdlePaths ?? 1;
-  $("#set-adaptive-busy-paths").value = state.settings.adaptiveBusyPaths ?? 0;
-  $("#set-adaptive-idle-mins").value = state.settings.adaptiveIdleMins ?? 5;
-  $("#set-adaptive-busy-secs").value = state.settings.adaptiveBusySecs ?? 30;
-  $("#set-adaptive-busy-kbps").value = state.settings.adaptiveBusyKbps ?? 256;
-  $("#set-adaptive-busy-conns").value = state.settings.adaptiveBusyConns ?? 4;
-  $("#set-adaptive-cooldown").value = state.settings.adaptiveCooldownSecs ?? 120;
-  $("#set-idle-sleep").value = state.settings.yamabikoIdleSleepMins ?? 10;
-  $("#set-yamabiko-threads").value = state.settings.yamabikoThreads ?? 2;
-  $("#set-panel").checked = state.settings.panelEnabled !== false;
-  $("#set-controller").value = state.settings.concordController || "0.0.0.0:19090";
+  fillField("rules-text", "value", (state.rules || []).join("\n"));
+  fillField("dns-mode", "value", state.dns.enhancedMode);
+  fillField("dns-ns", "value", (state.dns.nameserver || []).join("\n"));
+  fillField("dns-fallback", "value", (state.dns.fallback || []).join("\n"));
+  fillField("dns-respect", "checked", state.dns.respectRules);
+  fillField("dns-ipv6", "checked", state.dns.ipv6);
+  fillField("set-tun", "checked", state.settings.tunEnable);
+  fillField("set-gateway", "checked", state.settings.lanGateway);
+  fillField("set-cn", "checked", state.settings.chinaDirect);
+  fillField("set-quic", "checked", state.settings.blockQuicUdp443);
+  fillField("set-mode", "value", state.settings.mode);
+  fillField("set-adaptive-paths", "checked", state.settings.adaptivePaths !== false);
+  fillField("set-adaptive-idle-paths", "value", state.settings.adaptiveIdlePaths ?? 1);
+  fillField("set-adaptive-busy-paths", "value", state.settings.adaptiveBusyPaths ?? 0);
+  fillField("set-adaptive-idle-mins", "value", state.settings.adaptiveIdleMins ?? 5);
+  fillField("set-adaptive-busy-secs", "value", state.settings.adaptiveBusySecs ?? 30);
+  fillField("set-adaptive-busy-kbps", "value", state.settings.adaptiveBusyKbps ?? 256);
+  fillField("set-adaptive-busy-conns", "value", state.settings.adaptiveBusyConns ?? 4);
+  fillField("set-adaptive-cooldown", "value", state.settings.adaptiveCooldownSecs ?? 120);
+  fillField("set-idle-sleep", "value", state.settings.yamabikoIdleSleepMins ?? 10);
+  fillField("set-yamabiko-threads", "value", state.settings.yamabikoThreads ?? 2);
+  fillField("set-panel", "checked", state.settings.panelEnabled !== false);
+  fillField("set-controller", "value", state.settings.concordController || "0.0.0.0:19090");
 }
 function nodeTable(nodes, kind) {
   const filter = ($("#node-filter").value || "").toLowerCase();
   const rows = nodes.filter(n => n.name.toLowerCase().includes(filter)).map(n => `
     <tr><td><span class="badge ${kind === "tsubasa" ? "tsu" : ""}">${kind}</span> <b>${esc(n.name)}</b></td>
-    <td data-label="服务器">${esc(n.server || n.config?.server || "")}${n.config?.port ? ":" + n.config.port : ""}</td>
+    <td data-label="服务器">${esc(n.server || n.config?.server || "")}${n.config?.port ? ":" + esc(n.config.port) : ""}</td>
     <td data-label="协议">${esc(n.transport || n.kind || "")}${n.look ? " · look=" + esc(n.look) : ""}${n.obfs ? " · obfs" : ""}</td>
     <td data-label="状态">${n.enabled ? "启用" : "禁用"}${kind === "tsubasa"
       ? `<br><span class="muted">注入: ${(n.injectGroups || []).length
           ? esc(n.injectGroups.join("、")) : "自动"}</span>` : ""}</td>
     <td><button data-delay="${esc(n.name)}">测延迟</button>
-        <button data-toggle-${kind}="${esc(n.id)}">${n.enabled ? "禁用" : "启用"}</button>
+        ${isAdmin() ? `<button data-toggle-${kind}="${esc(n.id)}">${n.enabled ? "禁用" : "启用"}</button>
         <button data-edit-${kind}="${esc(n.id)}">编辑</button>
-        <button data-del-${kind}="${esc(n.id)}">删除</button></td></tr>`).join("");
+        <button data-del-${kind}="${esc(n.id)}">删除</button>` : ""}</td></tr>`).join("");
   return rows ? `<div class="table-scroll"><table><tr><th>名称</th><th>服务器</th><th>协议</th><th>状态</th><th></th></tr>${rows}</table></div>`
     : `<p class="muted">暂无节点。</p>`;
 }
@@ -402,8 +634,8 @@ function renderNodes() {
       b.textContent = `${r.delay ?? "?"} ms`;
     } catch (e) { b.textContent = "失败"; toast(e.message); }
   });
-  $$("[data-del-tsubasa]").forEach(b => b.onclick = () => del(`/api/v1/tsubasa/nodes/${b.dataset.delTsubasa}`));
-  $$("[data-del-proxy]").forEach(b => b.onclick = () => del(`/api/v1/proxy/nodes/${b.dataset.delProxy}`));
+  $$("[data-del-tsubasa]").forEach(b => b.onclick = () => del(`/api/v1/tsubasa/nodes/${encodeURIComponent(b.dataset.delTsubasa)}`));
+  $$("[data-del-proxy]").forEach(b => b.onclick = () => del(`/api/v1/proxy/nodes/${encodeURIComponent(b.dataset.delProxy)}`));
   $$("[data-toggle-tsubasa]").forEach(b => b.onclick = () => toggleNode("tsubasa", b.dataset.toggleTsubasa));
   $$("[data-toggle-proxy]").forEach(b => b.onclick = () => toggleNode("proxy", b.dataset.toggleProxy));
   $$("[data-edit-tsubasa]").forEach(b => b.onclick = () => editTsubasa(b.dataset.editTsubasa));
@@ -412,13 +644,19 @@ function renderNodes() {
 function toggleNode(kind, id) {
   const list = kind === "tsubasa" ? state.tsubasaNodes : state.proxyNodes;
   const n = list.find(x => x.id === id); if (!n) return;
-  api(`/api/v1/${kind}/nodes/${id}`, { method: "PUT", body: { ...n, enabled: !n.enabled } })
+  // tsubasa password in state is masked; "" means keep existing.
+  const body = kind === "tsubasa"
+    ? { ...n, password: "", enabled: !n.enabled }
+    : { ...n, enabled: !n.enabled };
+  api(`/api/v1/${kind}/nodes/${encodeURIComponent(id)}`, { method: "PUT", body })
     .then(() => { toast(n.enabled ? "已禁用" : "已启用"); refreshState(); })
     .catch(e => toast(e.message));
 }
 async function del(path) {
   if (!confirm("确定删除？")) return;
-  await api(path, { method: "DELETE" }); toast("已删除"); refreshState();
+  try {
+    await api(path, { method: "DELETE" }); toast("已删除"); refreshState();
+  } catch (e) { toast(e.message); }
 }
 
 // Group checkbox picker. Only groups that can actually receive the
@@ -626,7 +864,7 @@ function editTsubasa(id) {
       streamsUdp: q("streamsUdp").checked, ccEnabled: q("ccEnabled").checked,
       rawToml: q("rawToml").value.trim() || null, extra };
     const body = { ...n, name: q("name").value.trim(), server: q("server").value.trim(),
-      password: q("password").value || "••••••••",
+      password: q("password").value, // "" = keep existing (server-side)
       transport, look, sni: q("sni").value.trim(),
       // look replaces obfs and prefix=none means obfs off (link-parser
       // semantics); normalise so render/export stay consistent.
@@ -636,7 +874,7 @@ function editTsubasa(id) {
       advanced: adv, injectGroups: [...checkedGroups] };
     saveBtn.disabled = true;
     try {
-      await api(`/api/v1/tsubasa/nodes/${id}`, { method: "PUT", body });
+      await api(`/api/v1/tsubasa/nodes/${encodeURIComponent(id)}`, { method: "PUT", body });
       close(); toast("已保存"); refreshState();
     } catch (e) { saveBtn.disabled = false; fail(e.message); }
   };
@@ -647,7 +885,7 @@ function editProxy(id) {
   if (text == null) return;
   try {
     const config = JSON.parse(text);
-    api(`/api/v1/proxy/nodes/${id}`, { method: "PUT", body: { ...n, config } })
+    api(`/api/v1/proxy/nodes/${encodeURIComponent(id)}`, { method: "PUT", body: { ...n, config } })
       .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
   } catch { toast("JSON 格式错误"); }
 }
@@ -689,6 +927,7 @@ function setGroupCollapsedDom(card, collapsed) {
   }
 }
 async function renderGroups() {
+  if (!state) return;
   // Live groups from Concord controller (includes YAML profile groups and
   // subscription provider nodes), then manually defined groups.
   try {
@@ -701,6 +940,7 @@ async function renderGroups() {
   paintGroups();
 }
 function paintGroups() {
+  if (!state) return;
   const query = ($("#group-filter")?.value || "").trim().toLowerCase();
   const searching = !!query;
   const match = (name, members) => !searching ||
@@ -719,7 +959,7 @@ function paintGroups() {
          <span class="muted">${g.all.length} 成员 · 当前: ${esc(g.now || "—")}</span>`,
         `<div>${g.all.map(m =>
           `<span class="member ${g.now === m ? "selected" : ""}"
-            ${g.type === "Selector" ? `data-select-group="${esc(g.name)}" data-member="${esc(m)}"` : ""}>${esc(m)}</span>`).join("")}
+            ${g.type === "Selector" && isAdmin() ? `data-select-group="${esc(g.name)}" data-member="${esc(m)}"` : ""}>${esc(m)}</span>`).join("")}
         </div>`,
         groupCollapsed(key, g.all.length, total, searching));
     }).join("");
@@ -734,12 +974,12 @@ function paintGroups() {
        <span class="muted">${members.length} 成员 · 当前: ${esc(g.selected || "—")}</span>`,
       `<div>${members.map(m =>
         `<span class="member ${g.selected === m ? "selected" : ""}"
-          data-select-group="${esc(g.name)}" data-member="${esc(m)}">${esc(m)}</span>`).join("")}
+          ${isAdmin() ? `data-select-group="${esc(g.name)}" data-member="${esc(m)}"` : ""}>${esc(m)}</span>`).join("")}
       </div>
-      <div class="row" style="margin-top:.6rem">
+      ${isAdmin() ? `<div class="row" style="margin-top:.6rem">
         <button data-edit-group="${esc(g.id)}">编辑成员/类型</button>
         <button data-del-group="${esc(g.id)}">删除</button>
-      </div>`,
+      </div>` : ""}`,
       groupCollapsed(key, members.length, total, searching));
   }).join("");
   $("#groups").innerHTML = (live + manual) ||
@@ -765,13 +1005,13 @@ function paintGroups() {
       refreshState();
     } catch (e) { toast(e.message); }
   });
-  $$("[data-del-group]").forEach(b => b.onclick = () => del(`/api/v1/groups/${b.dataset.delGroup}`));
+  $$("[data-del-group]").forEach(b => b.onclick = () => del(`/api/v1/groups/${encodeURIComponent(b.dataset.delGroup)}`));
   $$("[data-edit-group]").forEach(b => b.onclick = () => {
     const g = state.groups.find(x => x.id === b.dataset.editGroup); if (!g) return;
     const kind = prompt("类型 select/url-test/fallback/load-balance/smart", g.kind); if (kind == null) return;
     const members = prompt(`成员（逗号分隔，可选: ${allMembers().join(", ")}）`, g.members.join(","));
     if (members == null) return;
-    api(`/api/v1/groups/${g.id}`, { method: "PUT", body: { ...g, kind,
+    api(`/api/v1/groups/${encodeURIComponent(g.id)}`, { method: "PUT", body: { ...g, kind,
       members: members.split(",").map(s => s.trim()).filter(Boolean) } })
       .then(() => { toast("已保存"); refreshState(); }).catch(e => toast(e.message));
   });
@@ -782,13 +1022,13 @@ function renderSubs() {
     ${state.subscriptions.map(s => `<tr><td>${esc(s.name)}</td><td data-label="类型">${esc(s.kind)}</td>
       <td class="muted" data-label="地址">${esc(s.url)}</td>
       <td data-label="更新">${s.lastUpdatedUnix ? new Date(s.lastUpdatedUnix * 1000).toLocaleString() : "—"}</td>
-      <td><button data-refresh-sub="${esc(s.id)}">更新</button>
-          <button data-del-sub="${esc(s.id)}">删除</button></td></tr>`).join("")}</table></div>`
+      <td>${isAdmin() ? `<button data-refresh-sub="${esc(s.id)}">更新</button>
+          <button data-del-sub="${esc(s.id)}">删除</button>` : ""}</td></tr>`).join("")}</table></div>`
     : `<p class="muted">暂无订阅。</p>`;
-  $$("[data-del-sub]").forEach(b => b.onclick = () => del(`/api/v1/subscriptions/${b.dataset.delSub}`));
+  $$("[data-del-sub]").forEach(b => b.onclick = () => del(`/api/v1/subscriptions/${encodeURIComponent(b.dataset.delSub)}`));
   $$("[data-refresh-sub]").forEach(b => b.onclick = async () => {
     b.textContent = "更新中…";
-    try { await api(`/api/v1/subscriptions/${b.dataset.refreshSub}/refresh`, { method: "POST", body: {} });
+    try { await api(`/api/v1/subscriptions/${encodeURIComponent(b.dataset.refreshSub)}/refresh`, { method: "POST", body: {} });
       toast("订阅已更新"); refreshState();
     } catch (e) { toast(e.message); b.textContent = "更新"; }
   });
@@ -803,37 +1043,39 @@ function renderProfiles() {
       const s = p.summary || {};
       const active = state.activeProfileId === p.id;
       return `<tr><td><b>${esc(p.name)}</b><br><span class="muted">${esc(p.filename)} · ${esc(p.source)}</span></td>
-        <td data-label="内容">${s.proxyCount ?? "?"} 节点 · ${(s.groups || []).length} 策略组 ·
-            ${(s.providers || []).length} 订阅 provider · ${s.ruleCount ?? "?"} 规则
+        <td data-label="内容">${esc(s.proxyCount ?? "?")} 节点 · ${(s.groups || []).length} 策略组 ·
+            ${(s.providers || []).length} 订阅 provider · ${esc(s.ruleCount ?? "?")} 规则
             ${(s.warnings || []).map(w => `<br><span class="muted">⚠ ${esc(w)}</span>`).join("")}</td>
         <td data-label="状态">${active ? '<span class="badge tsu">已激活</span>' : "未激活"}</td>
-        <td>${active
+        <td>${isAdmin() ? `${active
           ? `<button data-deactivate-profile>停用</button>`
           : `<button data-activate-profile="${esc(p.id)}">激活</button>`}
           ${p.url ? `<button data-refresh-profile="${esc(p.id)}">更新</button>` : ""}
           <button data-edit-profile="${esc(p.id)}">编辑注入组</button>
-          <button data-del-profile="${esc(p.id)}">删除</button></td></tr>`;
+          <button data-del-profile="${esc(p.id)}">删除</button>` : ""}</td></tr>`;
     }).join("")}</table></div>`
     : `<p class="muted">还没有 YAML 配置文件。上传你的 mihomo/Concord YAML 后激活即可。</p>`;
   $$("[data-activate-profile]").forEach(b => b.onclick = async () => {
-    try { await api(`/api/v1/profiles/${b.dataset.activateProfile}/activate`,
+    try { await api(`/api/v1/profiles/${encodeURIComponent(b.dataset.activateProfile)}/activate`,
         { method: "POST", body: {} });
       toast("YAML 配置已激活，tsubasa 节点已注入策略组"); refreshState(); }
     catch (e) { toast(e.message); }
   });
   $$("[data-deactivate-profile]").forEach(b => b.onclick = async () => {
-    await api("/api/v1/profiles/deactivate", { method: "POST", body: {} });
-    toast("已停用 YAML 配置，回到面板自建规则"); refreshState();
+    try {
+      await api("/api/v1/profiles/deactivate", { method: "POST", body: {} });
+      toast("已停用 YAML 配置，回到面板自建规则"); refreshState();
+    } catch (e) { toast(e.message); }
   });
   $$("[data-refresh-profile]").forEach(b => b.onclick = async () => {
     b.textContent = "更新中…";
-    try { await api(`/api/v1/profiles/${b.dataset.refreshProfile}/refresh`,
+    try { await api(`/api/v1/profiles/${encodeURIComponent(b.dataset.refreshProfile)}/refresh`,
         { method: "POST", body: {} });
       toast("YAML 订阅已更新"); refreshState(); }
     catch (e) { toast(e.message); b.textContent = "更新"; }
   });
   $$("[data-del-profile]").forEach(b => b.onclick = () =>
-    del(`/api/v1/profiles/${b.dataset.delProfile}`));
+    del(`/api/v1/profiles/${encodeURIComponent(b.dataset.delProfile)}`));
   $$("[data-edit-profile]").forEach(b => b.onclick = async () => {
     const p = (state.profiles || []).find(x => x.id === b.dataset.editProfile);
     if (!p) return;
@@ -841,8 +1083,8 @@ function renderProfiles() {
       `配置文件 ${p.name}：tsubasa 节点默认注入哪些组？（节点单独设置优先）`, p.injectGroups, p.summary?.groups);
     if (injectGroups == null) return;
     try {
-      const full = await api(`/api/v1/profiles/${p.id}`);
-      await api(`/api/v1/profiles/${p.id}`, { method: "PUT", body: { ...full, injectGroups } });
+      const full = await api(`/api/v1/profiles/${encodeURIComponent(p.id)}`);
+      await api(`/api/v1/profiles/${encodeURIComponent(p.id)}`, { method: "PUT", body: { ...full, injectGroups } });
       toast("已保存"); refreshState();
     } catch (e) { toast(e.message); }
   });
@@ -881,14 +1123,61 @@ $$("#nav button").forEach(b => b.onclick = () => {
   $$(".view").forEach(v => v.classList.toggle("hidden", v.id !== "view-" + b.dataset.view));
   $("#view-title").textContent = b.textContent;
   if (b.dataset.view === "logs") loadLogs();
-  if (b.dataset.view === "system") loadDiag();
+  if (b.dataset.view === "system") { loadDiag(); loadCores(); }
+  // Live groups change outside state refreshes (selection, core
+  // restart): refetch on entry instead of showing the stale paint.
+  if (b.dataset.view === "groups") {
+    if (state) renderGroups();
+    else refreshState().catch(e => toast(e.message));
+  }
+  // Views not rebuilt while hidden: paint current metrics on entry,
+  // or the disconnected placeholder when there is no live frame.
+  if (b.dataset.view === "dashboard") {
+    if (metrics) { drawChart(); renderCores(); } else renderMetricsPlaceholder();
+  }
+  if (b.dataset.view === "connections") {
+    if (metrics) renderConnections(); else renderMetricsPlaceholder();
+  }
 });
 async function loadLogs() {
-  const r = await api("/api/v1/logs");
-  $("#logs").textContent = (r.logs || []).join("\n") || "暂无日志";
+  if (!isAdmin()) { $("#logs").textContent = "日志仅管理员可见"; return; }
+  try {
+    const r = await api("/api/v1/logs");
+    $("#logs").textContent = (r.logs || []).join("\n") || "暂无日志";
+  } catch (e) { toast(e.message); }
 }
+async function loadCores() {
+  const box = $("#core-list");
+  box.innerHTML = '<p class="muted">正在检查官方最新版…</p>';
+  try {
+    const r = await api("/api/v1/cores/check");
+    box.innerHTML = (r.cores || []).map(c => `
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <span><b>${esc(c.name)}</b><br>
+        <span class="muted">当前 ${esc(c.installed || "未安装")}${c.latest ? ` · 最新 ${esc(c.latest)}` : ""}${c.error ? ` · ${esc(c.error)}` : ""}</span></span>
+        ${c.updateAvailable && isAdmin()
+          ? `<button class="primary" style="flex:0 0 auto" data-core-update="${esc(c.id)}">更新到 ${esc(c.latest)}</button>`
+          : `<span class="muted">${c.updateAvailable ? "有新版（管理员可更新）"
+              : c.latest ? "已是最新" : ""}</span>`}
+      </div>`).join("");
+    $$("[data-core-update]").forEach(b => b.onclick = async () => {
+      b.disabled = true; b.textContent = "下载更新中…";
+      try {
+        const r = await api(`/api/v1/cores/update/${encodeURIComponent(b.dataset.coreUpdate)}`,
+          { method: "POST", body: {} });
+        toast(r.alreadyCurrent ? "已是最新版" : `已更新到 ${r.version} 并重启内核`);
+        loadCores(); loadDiag(); refreshState();
+      } catch (e) { toast(e.message); b.disabled = false; b.textContent = "重试更新"; }
+    });
+  } catch (e) { box.innerHTML = `<p class="muted">检查失败：${esc(e.message)}</p>`; }
+}
+$("#check-cores").onclick = loadCores;
 async function loadDiag() {
-  $("#diagnostics").textContent = JSON.stringify(await api("/api/v1/system/diagnostics"), null, 2);
+  if (!isAdmin()) { $("#diagnostics").textContent = "诊断仅管理员可见"; return; }
+  try {
+    $("#diagnostics").textContent =
+      JSON.stringify(await api("/api/v1/system/diagnostics"), null, 2);
+  } catch (e) { toast(e.message); }
 }
 $("#refresh-logs").onclick = loadLogs;
 $("#refresh-diag").onclick = loadDiag;
@@ -935,9 +1224,20 @@ $("#add-proxy").onclick = async () => {
     toast("已导入"); refreshState(); } catch (e) { toast(e.message); }
 };
 $("#export-tsubasa").onclick = async () => {
-  const r = await api("/api/v1/tsubasa/export");
-  await navigator.clipboard.writeText((r.links || []).join("\n")).catch(() => {});
-  toast("tsubasa 链接已复制到剪贴板（含密码，勿分享）");
+  try {
+    const r = await api("/api/v1/tsubasa/export");
+    const text = (r.links || []).join("\n");
+    if (!text.trim()) { toast("没有可导出的 tsubasa 链接"); return; }
+    // navigator.clipboard needs a secure context; on plain-HTTP LAN
+    // it is undefined, and even where present writeText can reject
+    // (permission / focus). Both cases fall back to the prompt.
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(text); copied = true; } catch {}
+    }
+    if (copied) toast("tsubasa 链接已复制到剪贴板（含密码，勿分享）");
+    else prompt("复制以下 tsubasa 链接（含密码，勿分享）", text);
+  } catch (e) { toast(e.message); }
 };
 $("#add-group").onclick = async () => {
   const name = prompt("策略组名称"); if (!name) return;
@@ -955,7 +1255,9 @@ $("#add-sub").onclick = async () => {
 };
 $("#save-rules").onclick = async () => {
   const rules = $("#rules-text").value.split("\n").map(s => s.trim()).filter(Boolean);
+  const snap = snapshotFields(["rules-text"]);
   try { await api("/api/v1/rules", { method: "PUT", body: { rules } });
+    clearDirtyIfUnchanged(["rules-text"], snap);
     toast("规则已保存并重载"); } catch (e) { toast(e.message); }
 };
 $("#save-dns").onclick = async () => {
@@ -963,7 +1265,11 @@ $("#save-dns").onclick = async () => {
     nameserver: $("#dns-ns").value.split("\n").map(s => s.trim()).filter(Boolean),
     fallback: $("#dns-fallback").value.split("\n").map(s => s.trim()).filter(Boolean),
     respectRules: $("#dns-respect").checked, ipv6: $("#dns-ipv6").checked };
-  try { await api("/api/v1/dns", { method: "PUT", body: dns }); toast("DNS 已保存"); refreshState(); }
+  const dnsFields = ["dns-mode", "dns-ns", "dns-fallback", "dns-respect", "dns-ipv6"];
+  const snap = snapshotFields(dnsFields);
+  try { await api("/api/v1/dns", { method: "PUT", body: dns });
+    clearDirtyIfUnchanged(dnsFields, snap);
+    toast("DNS 已保存"); refreshState(); }
   catch (e) { toast(e.message); }
 };
 const saveSettings = async () => {
@@ -992,7 +1298,18 @@ const saveSettings = async () => {
     adaptiveCooldownSecs: Number($("#set-adaptive-cooldown").value),
     yamabikoIdleSleepMins: Number($("#set-idle-sleep").value),
     yamabikoThreads: threads };
+  // Only the fields this save actually sends: clearing all
+  // FORM_FIELDS also wiped unsaved rules/DNS/panel edits, which the
+  // refreshState() below then overwrote with the server values.
+  const settingsFields = ["set-tun", "set-gateway", "set-cn", "set-quic",
+    "set-mode", "set-adaptive-paths", "set-adaptive-idle-paths",
+    "set-adaptive-busy-paths", "set-adaptive-idle-mins",
+    "set-adaptive-busy-secs", "set-adaptive-busy-kbps",
+    "set-adaptive-busy-conns", "set-adaptive-cooldown", "set-idle-sleep",
+    "set-yamabiko-threads"];
+  const snap = snapshotFields(settingsFields);
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
+    clearDirtyIfUnchanged(settingsFields, snap);
     toast("设置已保存"); await refreshState(); refreshMetrics(); } catch (e) { toast(e.message); }
 };
 $("#save-settings").onclick = saveSettings;
@@ -1002,16 +1319,21 @@ $("#save-panel").onclick = async () => {
   if (!panelEnabled && !confirm("关闭 Web 面板后将裸核运行：日常管理用 zashboard，导入节点/重新打开面板需 SSH 输入 tr。确定关闭？")) return;
   const settings = { ...state.settings, panelEnabled,
     concordController: $("#set-controller").value.trim() };
+  const panelFields = ["set-panel", "set-controller"];
+  const snap = snapshotFields(panelFields);
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
     if (!panelEnabled) { toast("面板已关闭，正在切换到裸核状态页…");
       setTimeout(() => location.reload(), 800); }
-    else { toast("面板 / controller 设置已保存"); refreshState(); } }
+    else { clearDirtyIfUnchanged(panelFields, snap);
+      toast("面板 / controller 设置已保存"); refreshState(); } }
   catch (e) { toast(e.message); }
 };
 $("#show-plan").onclick = async () => {
-  const plan = await api("/api/v1/system/transparent-plan");
-  const el = $("#plan"); el.classList.remove("hidden");
-  el.textContent = Object.entries(plan).map(([k, v]) => `## ${k}\n${v}`).join("\n");
+  try {
+    const plan = await api("/api/v1/system/transparent-plan");
+    const el = $("#plan"); el.classList.remove("hidden");
+    el.textContent = Object.entries(plan).map(([k, v]) => `## ${k}\n${v}`).join("\n");
+  } catch (e) { toast(e.message); }
 };
 for (const [id, action] of [["#core-start", "start"], ["#core-stop", "stop"], ["#core-reload", "reload"]]) {
   $(id).onclick = async () => {
@@ -1021,20 +1343,30 @@ for (const [id, action] of [["#core-start", "start"], ["#core-stop", "stop"], ["
   };
 }
 $("#backup-btn").onclick = async () => {
-  const r = await api("/api/v1/backup");
-  const blob = new Blob([r.backup], { type: "application/json" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob); a.download = "tsurouter-backup.json"; a.click();
+  try {
+    const r = await api("/api/v1/backup");
+    const blob = new Blob([r.backup], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = "tsurouter-backup.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } catch (e) { toast(e.message); }
 };
 $("#restore-btn").onclick = async () => {
   try { await api("/api/v1/backup/restore",
       { method: "POST", body: { backup: $("#restore-text").value } });
-    toast("备份已恢复"); refreshState(); } catch (e) { toast(e.message); }
+    // Restore invalidates all sessions server-side; reload to login.
+    toast("备份已恢复，请重新登录");
+    setTimeout(() => location.reload(), 800);
+  } catch (e) { toast(e.message); }
 };
 $("#change-password").onclick = async () => {
   try { await api("/api/v1/auth/password",
       { method: "POST", body: { password: $("#new-password").value, which: "admin" } });
-    toast("管理员密码已修改"); } catch (e) { toast(e.message); }
+    // Own session was invalidated with the password change.
+    toast("管理员密码已修改，请重新登录");
+    setTimeout(() => location.reload(), 800);
+  } catch (e) { toast(e.message); }
 };
 $("#set-viewer").onclick = async () => {
   try { await api("/api/v1/auth/password",
@@ -1042,8 +1374,10 @@ $("#set-viewer").onclick = async () => {
     toast("只读密码已设置"); } catch (e) { toast(e.message); }
 };
 $("#show-yaml").onclick = async () => {
-  const r = await api("/api/v1/config/concord.yaml");
-  const el = $("#yaml"); el.classList.remove("hidden"); el.textContent = r.yaml;
+  try {
+    const r = await api("/api/v1/config/concord.yaml");
+    const el = $("#yaml"); el.classList.remove("hidden"); el.textContent = r.yaml;
+  } catch (e) { toast(e.message); }
 };
 initDashboardLayout();
 boot().catch(e => { $("#login").classList.remove("hidden"); $("#login-error").textContent = e.message; });

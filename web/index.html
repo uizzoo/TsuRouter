@@ -177,6 +177,10 @@
           </div>
           <p class="muted">保存后约 10 秒内生效，不用重启；线程数改后自动重启运行中的 yamabiko 节点生效，睡眠节点下次唤醒生效。服务器探活间隔与 FEC 在节点「编辑」里改（keepalive 默认 15s，fec.min 空=自适应）；有流量时每条路径约 0.1 秒的探测是 yamabiko 内核内部行为，不受此设置影响。</p>
           <button class="primary" id="save-tsubasa-settings">保存 tsubasa 设置</button></div>
+        <div class="card"><h3>内核</h3>
+          <div id="core-list"><p class="muted">打开系统页后自动检查…</p></div>
+          <button id="check-cores">检查内核更新</button>
+          <p class="muted">Concord / yamabiko 从官方 GitHub Releases 下载，SHA256 校验通过才安装；版本一致不重复下载。更新后自动重启对应内核（睡眠中的 tsubasa 节点下次唤醒用新版），失败自动回滚旧版。yamabiko 升级后请确认 tsubasa 服务端版本兼容（310/312/313 同代互通）。</p></div>
         <div class="card"><h3>诊断</h3><pre id="diagnostics" class="pre"></pre>
           <button id="refresh-diag">重新检测</button></div>
         <div class="card"><h3>备份与恢复</h3>
