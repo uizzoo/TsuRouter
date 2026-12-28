@@ -25,33 +25,49 @@ impl App {
             sessions: Mutex::new(HashMap::new()), login_fails: Mutex::new(HashMap::new()),
             traffic_prev: Mutex::new(None) })
     }
-    fn role(&self, req: &Request) -> Option<String> {
-        let token = req.bearer.clone()
+    fn token_of(req: &Request) -> Option<String> {
+        req.bearer.clone()
             .or_else(|| req.cookie("tsurouter_session"))
-            .or_else(|| req.query_get("token"))?;
+            .or_else(|| req.query_get("token"))
+    }
+    fn session_role(&self, token: &str) -> Option<String> {
         let mut sessions = self.sessions.lock().unwrap();
-        match sessions.get(&token) {
+        match sessions.get(token) {
             Some((role, exp)) if *exp > Instant::now() => Some(role.clone()),
-            _ => { sessions.remove(&token); None }
+            _ => { sessions.remove(token); None }
         }
+    }
+    fn role(&self, req: &Request) -> Option<String> {
+        self.session_role(&Self::token_of(req)?)
     }
     fn metrics(&self) -> Value {
         let state = self.store.snapshot();
         let (ctrl, secret) = effective_controller(&state);
-        let conns = http_get_json(&ctrl, "/connections", secret.as_deref())
-            .unwrap_or(Value::Null);
-        let up_total = conns.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
-        let down_total = conns.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+        let fetched = http_get_json(&ctrl, "/connections", secret.as_deref());
         let (mut up_rate, mut down_rate) = (0u64, 0u64);
-        {
-            let mut prev = self.traffic_prev.lock().unwrap();
-            if let Some((pu, pd, t)) = *prev {
-                let secs = t.elapsed().as_secs_f64().max(0.001);
-                up_rate = ((up_total.saturating_sub(pu)) as f64 / secs) as u64;
-                down_rate = ((down_total.saturating_sub(pd)) as f64 / secs) as u64;
+        let (up_total, down_total, conns) = match fetched {
+            Ok(conns) => {
+                let up_total = conns.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let down_total = conns.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut prev = self.traffic_prev.lock().unwrap();
+                if let Some((pu, pd, t)) = *prev {
+                    let secs = t.elapsed().as_secs_f64().max(0.001);
+                    up_rate = ((up_total.saturating_sub(pu)) as f64 / secs) as u64;
+                    down_rate = ((down_total.saturating_sub(pd)) as f64 / secs) as u64;
+                }
+                *prev = Some((up_total, down_total, Instant::now()));
+                (up_total, down_total, conns)
             }
-            *prev = Some((up_total, down_total, Instant::now()));
-        }
+            Err(_) => {
+                // Controller unreachable: do NOT record 0 totals as the
+                // new baseline, or the next successful sample computes
+                // a huge fake rate spike from the full cumulative total.
+                // Report last known totals with zero rate instead.
+                let prev = self.traffic_prev.lock().unwrap();
+                let (pu, pd) = prev.map(|(u, d, _)| (u, d)).unwrap_or((0, 0));
+                (pu, pd, Value::Null)
+            }
+        };
         let conn_list = conns.get("connections").cloned().unwrap_or(json!([]));
         let core_status = self.cores.lock().unwrap().status_json(&state);
         json!({
@@ -202,19 +218,70 @@ pub fn serve(app: Arc<App>, addr: &str) -> Result<(), String> {
             }
         });
     }
+    // Cap concurrent connection threads: slow/stalled clients must not
+    // exhaust threads/memory. 64 is far above real panel use (a few
+    // browsers, each holding one WS + occasional API calls).
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => { let app = app.clone(); std::thread::spawn(move || handle(app, s)); }
+            Ok(mut s) => {
+                let Some(guard) = ConnGuard::try_acquire(&active, 64) else {
+                    // Over capacity: answer 503 instead of silently
+                    // dropping, so clients/proxies can back off.
+                    s.set_write_timeout(Some(Duration::from_secs(2))).ok();
+                    let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\
+                        Content-Length: 0\r\nRetry-After: 5\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    // RAII: the slot is released on drop, including
+                    // when handle() panics and unwinds this thread.
+                    let _guard = guard;
+                    handle(app, s);
+                });
+            }
             Err(e) => eprintln!("accept error: {e}"),
         }
     }
     Ok(())
 }
 
+/// One in-flight connection slot; dropping releases it.
+struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl ConnGuard {
+    fn try_acquire(active: &Arc<std::sync::atomic::AtomicUsize>, limit: usize)
+        -> Option<Self>
+    {
+        if active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= limit {
+            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        } else {
+            Some(Self(active.clone()))
+        }
+    }
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn handle(app: Arc<App>, mut stream: TcpStream) {
-    let peer = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    // Normalize at the entry point: an IPv4-mapped IPv6 peer
+    // (::ffff:127.0.0.1, common on dual-stack sockets) must compare
+    // equal to its IPv4 form everywhere downstream (private-peer,
+    // loopback-proxy trust, login rate-limit key).
+    let peer = stream.peer_addr()
+        .map(|a| normalize_ip(a.ip()).to_string()).unwrap_or_default();
     let Some(req) = read_request(&mut stream, peer) else { return };
     if req.path == "/api/v1/ws" && req.headers.contains_key("sec-websocket-key") {
+        // Bare-core mode must close the WS too, not just HTTP routes.
+        if !app.store.snapshot().settings.panel_enabled {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
         handle_ws(&app, &req, &mut stream);
         return;
     }
@@ -222,6 +289,7 @@ fn handle(app: Arc<App>, mut stream: TcpStream) {
     let reason = match resp.status { 200 => "OK", 201 => "Created", 400 => "Bad Request",
         401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict",
         429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "OK" };
     let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
         X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\
@@ -236,11 +304,14 @@ fn handle(app: Arc<App>, mut stream: TcpStream) {
 
 fn read_request(stream: &mut TcpStream, peer: String) -> Option<Request> {
     stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    // Overall deadline, not just per-read: a client dripping one byte
+    // every 14s must not hold a connection thread indefinitely.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end = loop {
         if let Some(pos) = find(&buf, b"\r\n\r\n") { break pos + 4; }
-        if buf.len() > 64 * 1024 { return None; }
+        if buf.len() > 64 * 1024 || Instant::now() > deadline { return None; }
         match stream.read(&mut chunk) {
             Ok(0) => return None,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -259,18 +330,56 @@ fn read_request(stream: &mut TcpStream, peer: String) -> Option<Request> {
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
-    let content_len: usize = headers.get("content-length")
-        .and_then(|v| v.parse().ok()).unwrap_or(0);
-    if content_len > 8 * 1024 * 1024 { return None; }
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_len {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
+    let mut rest = buf[header_end..].to_vec();
+    let body = if headers.get("transfer-encoding")
+        .map(|v| v.to_lowercase().contains("chunked")).unwrap_or(false) {
+        // Minimal chunked decoder (some HTTP clients/proxies send
+        // bodies this way; ignoring it would silently drop the body).
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let line_end = loop {
+                if let Some(p) = find(&rest, b"\r\n") { break p; }
+                if rest.len() > 8192 || Instant::now() > deadline { return None; }
+                match stream.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(n) => rest.extend_from_slice(&chunk[..n]),
+                    Err(_) => return None,
+                }
+            };
+            let size_str = String::from_utf8_lossy(&rest[..line_end]).to_string();
+            let size = usize::from_str_radix(
+                size_str.split(';').next().unwrap_or("").trim(), 16).ok()?;
+            rest.drain(..line_end + 2);
+            if size == 0 { break; }
+            if out.len() + size > 8 * 1024 * 1024 { return None; }
+            while rest.len() < size + 2 {
+                if Instant::now() > deadline { return None; }
+                match stream.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(n) => rest.extend_from_slice(&chunk[..n]),
+                    Err(_) => return None,
+                }
+            }
+            out.extend_from_slice(&rest[..size]);
+            rest.drain(..size + 2); // chunk + trailing CRLF
         }
-    }
-    body.truncate(content_len);
+        out
+    } else {
+        let content_len: usize = headers.get("content-length")
+            .and_then(|v| v.parse().ok()).unwrap_or(0);
+        if content_len > 8 * 1024 * 1024 { return None; }
+        let mut body = rest;
+        while body.len() < content_len {
+            if Instant::now() > deadline { return None; }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        body.truncate(content_len);
+        body
+    };
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(),
             url::form_urlencoded::parse(q.as_bytes())
@@ -279,22 +388,119 @@ fn read_request(stream: &mut TcpStream, peer: String) -> Option<Request> {
     };
     let bearer = headers.get("authorization")
         .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.trim().to_string()));
-    Some(Request { method, path: percent_decode(&path), query, headers, body, bearer, peer })
+    // Path stays percent-encoded here; api() splits on '/' first and
+    // decodes each segment, so an encoded slash (%2F) inside a node /
+    // group name does not split it into two segments.
+    Some(Request { method, path, query, headers, body, bearer, peer })
 }
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 fn percent_decode(s: &str) -> String {
+    // Byte-wise only: slicing &str at i+1..i+3 panics when the escape
+    // straddles a multi-byte UTF-8 char boundary (e.g. "/%aé").
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
     let bytes = s.as_bytes(); let mut out = Vec::new(); let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v); i += 3; continue;
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo); i += 3; continue;
             }
         }
         out.push(bytes[i]); i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+/// Split a raw request path on '/' first, then percent-decode each
+/// segment: a node/group name containing '/' arrives as %2F and must
+/// stay one segment ("HK/A"), while literal '/' separates segments.
+fn decode_path_segments(path: &str) -> Vec<String> {
+    path.trim_start_matches("/api/v1/")
+        .split('/').map(percent_decode).collect()
+}
+
+/// Canonical IP form: IPv4-mapped IPv6 (::ffff:a.b.c.d) folds to the
+/// IPv4 address, so the same client cannot appear under two keys
+/// (rate limit) or dodge loopback/private checks.
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    }
+}
+fn parse_normalized_ip(s: &str) -> Option<std::net::IpAddr> {
+    s.trim().parse::<std::net::IpAddr>().ok().map(normalize_ip)
+}
+
+/// Loopback / RFC1918 / link-local / CGNAT (Tailscale) / IPv6 ULA+LL.
+fn is_private_peer(peer: &str) -> bool {
+    use std::net::IpAddr;
+    match parse_normalized_ip(peer) {
+        Some(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private()
+            || v4.is_link_local()
+            || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])),
+        Some(IpAddr::V6(v6)) => v6.is_loopback()
+            || (v6.segments()[0] & 0xfe00) == 0xfc00   // fc00::/7 ULA
+            || (v6.segments()[0] & 0xffc0) == 0xfe80, // fe80::/10 LL
+        None => false,
+    }
+}
+fn peer_is_loopback(peer: &str) -> bool {
+    parse_normalized_ip(peer).map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+/// Rate-limit identity. Behind a same-host reverse proxy every client
+/// shares peer=127.0.0.1 and one attacker's failures would lock out
+/// the admin; trust X-Forwarded-For only from a loopback peer (a LAN
+/// client cannot spoof it that way). Take the LAST entry: it is the
+/// address the trusted proxy itself appended (the client it saw);
+/// earlier entries are whatever the client claimed and are spoofable
+/// for evading the limit or framing another address.
+fn client_key(req: &Request) -> String {
+    if peer_is_loopback(&req.peer) {
+        if let Some(xff) = req.headers.get("x-forwarded-for") {
+            if let Some(last) = xff.split(',').last() {
+                if let Some(ip) = parse_normalized_ip(last) {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    parse_normalized_ip(&req.peer)
+        .map(|ip| ip.to_string()).unwrap_or_else(|| req.peer.clone())
+}
+/// Bound the login-failure table: drop expired windows, then evict
+/// the oldest entries (closest to expiry) down to the cap. Clearing
+/// the whole table at the cap would reset every attacker's counter
+/// at once — exactly what a flood of distinct source keys wants.
+fn prune_login_fails(fails: &mut HashMap<String, (u32, Instant)>) {
+    const CAP: usize = 4096;
+    fails.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
+    if fails.len() > CAP {
+        let mut by_age: Vec<(Instant, String)> = fails.iter()
+            .map(|(k, (_, t))| (*t, k.clone())).collect();
+        by_age.sort();
+        for (_, k) in by_age.into_iter().take(fails.len() - CAP) {
+            fails.remove(&k);
+        }
+    }
+}
+/// Secure cookie only when the request actually arrived over HTTPS
+/// (per a same-host TLS-terminating proxy): the panel's normal
+/// deployment is plain HTTP on the LAN, where Secure would make the
+/// browser drop the cookie and break login entirely.
+fn cookie_secure(req: &Request) -> bool {
+    peer_is_loopback(&req.peer) && req.headers.get("x-forwarded-proto")
+        .map(|v| v.trim().eq_ignore_ascii_case("https")).unwrap_or(false)
 }
 
 fn route(app: &Arc<App>, req: &Request) -> Response {
@@ -335,6 +541,13 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
     // --- auth ---
     if path == "/api/v1/auth/setup" && method == "POST" {
         if !state.admin_password_hash.is_empty() { return Response::err(409, "已完成初始化"); }
+        // First-run setup is unauthenticated by necessity; restrict it
+        // to LAN/loopback peers so a panel exposed to the internet
+        // before setup cannot be claimed by the first scanner.
+        if !is_private_peer(&req.peer) {
+            return Response::err(403,
+                "首次设置管理员密码请在局域网内访问面板（公网来源已拒绝）");
+        }
         let Ok(body) = req.json() else { return Response::err(400, "JSON 错误") };
         let pw = body["password"].as_str().unwrap_or("");
         if pw.len() < 10 { return Response::err(400, "管理员密码至少 10 位"); }
@@ -353,15 +566,26 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
         };
     }
     if path == "/api/v1/auth/login" && method == "POST" {
-        {
-            let fails = app.login_fails.lock().unwrap();
-            if let Some((n, t)) = fails.get(&req.peer) {
-                if *n >= 10 && t.elapsed() < Duration::from_secs(300) {
-                    return Response::err(429, "登录失败次数过多，请 5 分钟后重试");
-                }
-            }
-        }
+        // Parse first: a malformed body is not a password guess and
+        // must not consume the caller's rate-limit quota (a broken
+        // client/proxy mangling bodies would otherwise lock the
+        // admin out without a single guess being checked).
         let Ok(body) = req.json() else { return Response::err(400, "JSON 错误") };
+        let key = client_key(req);
+        {
+            // Reserve the attempt BEFORE the (slow) PBKDF2 verify:
+            // counting only completed failures lets N parallel guesses
+            // all pass the <10 check before any of them is recorded.
+            // Window is 5 minutes from the first attempt in it; a
+            // successful login clears the entry.
+            let mut fails = app.login_fails.lock().unwrap();
+            prune_login_fails(&mut fails);
+            let e = fails.entry(key.clone()).or_insert((0, Instant::now()));
+            if e.0 >= 10 {
+                return Response::err(429, "登录失败次数过多，请 5 分钟后重试");
+            }
+            e.0 += 1;
+        }
         let pw = body["password"].as_str().unwrap_or("");
         let role = if crate::auth::verify_password(pw, &state.admin_password_hash) { Some("admin") }
             else if !state.viewer_password_hash.is_empty()
@@ -369,31 +593,33 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
             else { None };
         return match role {
             Some(role) => {
-                app.login_fails.lock().unwrap().remove(&req.peer);
+                app.login_fails.lock().unwrap().remove(&key);
                 let token = crate::auth::random_token();
                 app.sessions.lock().unwrap().insert(token.clone(),
                     (role.into(), Instant::now() + Duration::from_secs(12 * 3600)));
                 let mut r = Response::ok(json!({"ok": true, "role": role, "token": token}));
                 r.headers.push(("Set-Cookie".into(), format!(
-                    "tsurouter_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200")));
+                    "tsurouter_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{}",
+                    if cookie_secure(req) { "; Secure" } else { "" })));
                 r
             }
-            None => {
-                let mut fails = app.login_fails.lock().unwrap();
-                let e = fails.entry(req.peer.clone()).or_insert((0, Instant::now()));
-                e.0 += 1; e.1 = Instant::now();
-                Response::err(401, "密码错误")
-            }
+            None => Response::err(401, "密码错误"),
         };
     }
     let Some(role) = app.role(req) else { return Response::err(401, "未登录或会话已过期") };
     if path == "/api/v1/auth/logout" && method == "POST" {
-        if let Some(t) = req.bearer.clone().or_else(|| req.cookie("tsurouter_session")) {
-            app.sessions.lock().unwrap().remove(&t);
+        // Invalidate every credential presented, not just the first:
+        // bearer + cookie may be two different live sessions.
+        let mut sessions = app.sessions.lock().unwrap();
+        for t in [req.bearer.clone(), req.cookie("tsurouter_session"),
+                  req.query_get("token")].into_iter().flatten() {
+            sessions.remove(&t);
         }
+        drop(sessions);
         let mut r = Response::ok(json!({"ok": true}));
-        r.headers.push(("Set-Cookie".into(),
-            "tsurouter_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".into()));
+        r.headers.push(("Set-Cookie".into(), format!(
+            "tsurouter_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+            if cookie_secure(req) { "; Secure" } else { "" })));
         return r;
     }
     if path == "/api/v1/auth/me" && method == "GET" {
@@ -407,7 +633,7 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
         }
     }
 
-    match api(app, req, &state) {
+    match api(app, req, &state, &role) {
         Ok(v) => Response::ok(v),
         Err((status, msg)) => Response::err(status, &msg),
     }
@@ -456,9 +682,44 @@ fn remove_member(s: &mut AppState, name: &str) {
 type ApiResult = Result<Value, (u16, String)>;
 fn bad(msg: impl Into<String>) -> (u16, String) { (400, msg.into()) }
 fn not_found(msg: impl Into<String>) -> (u16, String) { (404, msg.into()) }
+fn forbidden(msg: impl Into<String>) -> (u16, String) { (403, msg.into()) }
 
-fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
-    let seg: Vec<&str> = req.path.trim_start_matches("/api/v1/").split('/').collect();
+/// Reload cores after a saved change. The save already succeeded, so
+/// a reload failure is reported as `reloadError` on the success
+/// response (frontend toasts it) instead of an HTTP error — an error
+/// status would invite a retry that duplicates creates. It must
+/// never be silently swallowed: the running core would keep serving
+/// the old config while the panel claims the change applied.
+/// http_request returns Ok on any HTTP response; a controller
+/// rejection (unknown provider/group/member, bad secret) arrives as
+/// status >= 400 and must not be reported as success.
+fn http_status_error(result: Result<(u16, String), String>) -> Option<String> {
+    match result {
+        Ok((status, body)) if status >= 400 => {
+            let body = body.trim();
+            Some(if body.is_empty() { format!("HTTP {status}") }
+                 else { format!("HTTP {status}: {body}") })
+        }
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+fn with_reload(app: &Arc<App>, mut v: Value) -> Value {
+    if let Err(e) = app.reload_cores() {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("reloadError".into(), json!(e));
+        }
+    }
+    v
+}
+
+fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult {
+    let is_admin = role == "admin";
+    // Split first, decode per segment: %2F in a node/group name is
+    // data, not a separator.
+    let seg_owned = decode_path_segments(&req.path);
+    let seg: Vec<&str> = seg_owned.iter().map(|s| s.as_str()).collect();
     let method = req.method.as_str();
     let body = if method == "GET" { json!({}) } else { req.json().map_err(bad)? };
     let (ctrl, secret_opt) = effective_controller(state);
@@ -481,7 +742,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                                 .and_then(|c| c.as_str().map(|s| s.to_string()))
                                 .unwrap_or_default();
                             po.insert("summary".into(),
-                                crate::profile::profile_summary(&content)
+                                crate::profile::profile_summary_with_state(&content, state)
                                     .unwrap_or_else(|e| json!({"error": e})));
                         }
                     }
@@ -494,11 +755,133 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                         no.insert("password".into(), json!(if has { "••••••••" } else { "" }));
                     }
                 }
+                o.insert("role".into(), json!(role));
+                if !is_admin {
+                    // Viewer is for monitoring, not credential export:
+                    // proxy node configs carry passwords/UUIDs verbatim,
+                    // subscription/profile URLs carry tokens, raw TOML
+                    // and via may embed secrets. Keep only what the
+                    // read-only UI displays (name/type/server/port).
+                    if let Some(nodes) = o.get_mut("proxyNodes")
+                        .and_then(|x| x.as_array_mut()) {
+                        for n in nodes.iter_mut() {
+                            if let Some(no) = n.as_object_mut() {
+                                let cfg = no.get("config").cloned().unwrap_or(json!({}));
+                                let mut kept = serde_json::Map::new();
+                                for k in ["name", "type", "server", "port"] {
+                                    if let Some(val) = cfg.get(k) {
+                                        kept.insert(k.into(), val.clone());
+                                    }
+                                }
+                                no.insert("config".into(), Value::Object(kept));
+                            }
+                        }
+                    }
+                    if let Some(subs) = o.get_mut("subscriptions")
+                        .and_then(|x| x.as_array_mut()) {
+                        for s in subs.iter_mut() {
+                            if let Some(so) = s.as_object_mut() {
+                                so.insert("url".into(),
+                                    json!("••••••••（只读账号已隐藏）"));
+                            }
+                        }
+                    }
+                    if let Some(profiles) = o.get_mut("profiles")
+                        .and_then(|x| x.as_array_mut()) {
+                        for p in profiles.iter_mut() {
+                            if let Some(po) = p.as_object_mut() {
+                                po.insert("url".into(), json!(""));
+                            }
+                        }
+                    }
+                    if let Some(nodes) = o.get_mut("tsubasaNodes")
+                        .and_then(|x| x.as_array_mut()) {
+                        for n in nodes.iter_mut() {
+                            if let Some(no) = n.as_object_mut() {
+                                if no.get("via").and_then(|x| x.as_str())
+                                    .map(|x| !x.is_empty()).unwrap_or(false) {
+                                    no.insert("via".into(), json!("••••••••"));
+                                }
+                                if let Some(adv) = no.get_mut("advanced")
+                                    .and_then(|x| x.as_object_mut()) {
+                                    if adv.get("rawToml")
+                                        .map(|x| !x.is_null()).unwrap_or(false) {
+                                        adv.insert("rawToml".into(),
+                                            json!("••••••••（只读账号已隐藏）"));
+                                    }
+                                    adv.insert("extra".into(), json!({}));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Ok(v)
         }
         ("GET", ["metrics"]) => Ok(app.metrics()),
         ("GET", ["cores", "status"]) => Ok(app.cores.lock().unwrap().status_json(state)),
+        ("GET", ["cores", "check"]) => Ok(crate::core_update::check_cores(
+            &state.settings.concord_bin, &state.settings.yamabiko_bin)),
+        ("POST", ["cores", "update", id]) => {
+            let id = *id;
+            if crate::core_update::core_spec(id).is_none() {
+                return Err(not_found("unknown core"));
+            }
+            let old_bin = if id == "concord" { state.settings.concord_bin.clone() }
+                else { state.settings.yamabiko_bin.clone() };
+            let data_dir = app.cores.lock().unwrap().dir.clone();
+            // Download/verify without holding the cores lock (minutes on a
+            // slow line); the running core is untouched until the switch.
+            let downloaded = crate::core_update::download_core(id, &old_bin, &data_dir)
+                .map_err(|e| (502, e))?;
+            let (tag, new_bin) = match downloaded {
+                crate::core_update::Downloaded::AlreadyCurrent(tag) =>
+                    return Ok(json!({"ok": true, "core": id, "version": tag,
+                                     "alreadyCurrent": true})),
+                crate::core_update::Downloaded::Installed { tag, bin } =>
+                    (tag, bin.to_string_lossy().into_owned()),
+            };
+            let new_state = app.store.update(|s| {
+                if id == "concord" { s.settings.concord_bin = new_bin.clone(); }
+                else { s.settings.yamabiko_bin = new_bin.clone(); }
+                Ok(())
+            }).map_err(bad)?;
+            // Restart the updated core; on failure roll the bin setting
+            // back and restart with the old binary.
+            let restart = {
+                let mut cores = app.cores.lock().unwrap();
+                cores.clear_version_cache();
+                if cores.is_stopped() { Ok(()) }
+                else if id == "concord" {
+                    cores.restart_concord(&new_state).map(|_| ())
+                } else {
+                    // Running nodes restart on the new binary; sleeping
+                    // nodes stay asleep and wake onto it.
+                    cores.restart_running_yamabiko(&new_state, false)
+                }
+            };
+            match restart {
+                Ok(()) => Ok(json!({"ok": true, "core": id, "version": tag,
+                                    "bin": new_bin})),
+                Err(e) => {
+                    let rolled = app.store.update(|s| {
+                        if id == "concord" { s.settings.concord_bin = old_bin.clone(); }
+                        else { s.settings.yamabiko_bin = old_bin.clone(); }
+                        Ok(())
+                    }).unwrap_or_else(|_| new_state.clone());
+                    let mut cores = app.cores.lock().unwrap();
+                    cores.clear_version_cache();
+                    if !cores.is_stopped() {
+                        if id == "concord" {
+                            let _ = cores.restart_concord(&rolled);
+                        } else {
+                            let _ = cores.restart_running_yamabiko(&rolled, true);
+                        }
+                    }
+                    Err((502, format!("新内核重启失败，已回滚旧版: {e}")))
+                }
+            }
+        }
         ("POST", ["cores", action]) => {
             let mut cores = app.cores.lock().unwrap();
             match *action {
@@ -510,8 +893,19 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 _ => Err(not_found("unknown core action")),
             }
         }
-        ("GET", ["logs"]) => Ok(json!({"logs": app.cores.lock().unwrap().logs(300)})),
-        ("GET", ["system", "diagnostics"]) => Ok(diagnostics(state)),
+        // Core logs can carry node server addresses / connection
+        // metadata and diagnostics exposes host paths/versions:
+        // admin only, like backup/export. (The viewer UI still shows
+        // the logs/system tabs; it will toast this 403 on entry until
+        // the frontend hides them for viewers.)
+        ("GET", ["logs"]) => {
+            if !is_admin { return Err(forbidden("只读账号不能查看核心日志")); }
+            Ok(json!({"logs": app.cores.lock().unwrap().logs(300)}))
+        }
+        ("GET", ["system", "diagnostics"]) => {
+            if !is_admin { return Err(forbidden("只读账号不能查看系统诊断")); }
+            Ok(diagnostics(state))
+        }
         ("GET", ["system", "transparent-plan"]) =>
             Ok(json!(crate::concord::transparent_plan(state))),
         ("GET", ["connections"]) =>
@@ -523,8 +917,24 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
         ("GET", ["proxies"]) =>
             http_get_json(&ctrl, "/proxies", secret_opt.as_deref()).map_err(|e| (502, e)),
         ("GET", ["nodes", name, "delay"]) => {
+            // The URL is fetched by Concord through the selected node;
+            // an arbitrary caller-supplied URL is an SSRF oracle
+            // (internal services reachable via DIRECT/LAN nodes).
+            // The panel only ever uses the default, so whitelist the
+            // well-known generate_204 endpoints.
+            const DELAY_URLS: [&str; 6] = [
+                "https://www.gstatic.com/generate_204",
+                "http://www.gstatic.com/generate_204",
+                "https://cp.cloudflare.com/generate_204",
+                "http://cp.cloudflare.com/generate_204",
+                "https://www.google.com/generate_204",
+                "http://www.google.com/generate_204",
+            ];
             let url = req.query_get("url")
-                .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
+                .unwrap_or_else(|| DELAY_URLS[0].into());
+            if !DELAY_URLS.contains(&url.as_str()) {
+                return Err(bad("测速 URL 不在白名单内"));
+            }
             let path = format!("/proxies/{}/delay?timeout=5000&url={}",
                 urlencoding(name), urlencoding(&url));
             http_get_json(&ctrl, &path, secret_opt.as_deref()).map_err(|e| (502, e))
@@ -543,11 +953,14 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 }
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"added": result.0, "updated": result.1, "proxyAdded": proxy_added, "errors": errs}))
+            Ok(with_reload(app, json!({"added": result.0, "updated": result.1, "proxyAdded": proxy_added, "errors": errs})))
         }
-        ("GET", ["tsubasa", "export"]) => Ok(json!({
-            "links": state.tsubasa_nodes.iter().map(tsubasa_uri).collect::<Vec<_>>() })),
+        // Export links embed node passwords: admin only.
+        ("GET", ["tsubasa", "export"]) => {
+            if !is_admin { return Err(forbidden("只读账号不能导出节点链接")); }
+            Ok(json!({
+                "links": state.tsubasa_nodes.iter().map(tsubasa_uri).collect::<Vec<_>>() }))
+        }
         ("POST", ["tsubasa", "nodes"]) => {
             let mut node: TsubasaNode = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
@@ -560,8 +973,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             }
             let id = node.id.clone();
             app.store.update(|s| { s.tsubasa_nodes.push(node); Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true, "id": id}))
+            Ok(with_reload(app, json!({"ok": true, "id": id})))
         }
         ("PUT", ["tsubasa", "nodes", id]) => {
             let mut node: TsubasaNode = serde_json::from_value(body.clone())
@@ -570,15 +982,18 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             app.store.update(|s| {
                 let slot = s.tsubasa_nodes.iter_mut().find(|n| n.id == *id)
                     .ok_or_else(|| "节点不存在".to_string())?;
-                if node.password == "••••••••" { node.password = slot.password.clone(); }
+                // Empty password = keep existing (edit form / toggle
+                // send ""); any non-empty value is literal, so a real
+                // password that happens to equal the display mask
+                // "••••••••" remains settable.
+                if node.password.is_empty() { node.password = slot.password.clone(); }
                 let old_name = slot.name.clone();
                 node.id = id.to_string(); *slot = node;
                 rename_member(s, &old_name, &s.tsubasa_nodes.iter()
                     .find(|n| n.id == *id).unwrap().name.clone());
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("DELETE", ["tsubasa", "nodes", id]) => {
             app.store.update(|s| {
@@ -587,8 +1002,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 }
                 s.tsubasa_nodes.retain(|n| n.id != *id); Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         // ---- concord proxy nodes ----
         ("POST", ["proxy", "nodes"]) => {
@@ -602,8 +1016,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             }
             let id = node.id.clone();
             app.store.update(|s| { s.proxy_nodes.push(node); Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true, "id": id}))
+            Ok(with_reload(app, json!({"ok": true, "id": id})))
         }
         ("PUT", ["proxy", "nodes", id]) => {
             let mut node: ProxyNode = serde_json::from_value(body.clone())
@@ -617,8 +1030,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                     .find(|n| n.id == *id).unwrap().name.clone());
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("DELETE", ["proxy", "nodes", id]) => {
             app.store.update(|s| {
@@ -627,21 +1039,23 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 }
                 s.proxy_nodes.retain(|n| n.id != *id); Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         // ---- subscriptions / groups / rules / dns / settings ----
         ("POST", ["subscriptions"]) => {
             let mut sub: Subscription = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
             if sub.id.is_empty() { sub.id = new_id("sub"); }
-            if !(sub.url.starts_with("https://") || sub.url.starts_with("http://")) {
+            // Scheme is case-insensitive (deserialize already
+            // lowercases it; check the normalized form regardless).
+            let normalized = normalize_url_scheme(&sub.url);
+            if !(normalized.starts_with("https://")
+                || normalized.starts_with("http://")) {
                 return Err(bad("订阅地址必须是 http(s)://"));
             }
             let id = sub.id.clone();
             app.store.update(|s| { s.subscriptions.push(sub); Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true, "id": id}))
+            Ok(with_reload(app, json!({"ok": true, "id": id})))
         }
         ("PUT", ["subscriptions", id]) => {
             let mut sub: Subscription = serde_json::from_value(body.clone())
@@ -651,8 +1065,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                     .ok_or_else(|| "订阅不存在".to_string())?;
                 sub.id = id.to_string(); *slot = sub; Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("DELETE", ["subscriptions", id]) => {
             app.store.update(|s| {
@@ -660,14 +1073,13 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 s.tsubasa_nodes.retain(|n| n.source != *id);
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("POST", ["subscriptions", id, "refresh"]) => {
             let sub = state.subscriptions.iter().find(|s| s.id == *id)
                 .ok_or_else(|| not_found("订阅不存在"))?.clone();
             if sub.kind == "tsubasa" {
-                let text = fetch_url(&sub.url).map_err(|e| (502, e))?;
+                let text = fetch_url(&normalize_url_scheme(&sub.url)).map_err(|e| (502, e))?;
                 let nodes = parse_tsubasa_subscription(&text).map_err(bad)?;
                 let count = nodes.len();
                 app.store.update(|s| {
@@ -700,15 +1112,19 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                     }
                     Ok(())
                 }).map_err(bad)?;
-                let _ = app.reload_cores();
-                Ok(json!({"ok": true, "nodes": count}))
+                Ok(with_reload(app, json!({"ok": true, "nodes": count})))
             } else {
                 // Concord provider refresh via its controller, then reload.
-                let _ = http_request(&ctrl, "PUT",
+                let refresh_err = http_status_error(http_request(&ctrl, "PUT",
                     &format!("/providers/proxies/{}", urlencoding(&sub.name)),
-                    secret_opt.as_deref(), None);
-                let _ = app.reload_cores();
-                Ok(json!({"ok": true, "provider": sub.name}))
+                    secret_opt.as_deref(), None));
+                let mut v = with_reload(app, json!({"ok": true, "provider": sub.name}));
+                if let Some(e) = refresh_err {
+                    if v.get("reloadError").is_none() {
+                        v["reloadError"] = json!(format!("provider 更新失败: {e}"));
+                    }
+                }
+                Ok(v)
             }
         }
         // ---- mihomo/Concord YAML profile files ----
@@ -716,15 +1132,17 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             "activeProfileId": state.active_profile_id,
             "profiles": state.profiles.iter().map(|p| json!({
                 "id": p.id, "name": p.name, "filename": p.filename, "source": p.source,
-                "url": p.url, "intervalSecs": p.interval_secs,
+                // Subscription URLs carry tokens; viewer gets none.
+                "url": if is_admin { p.url.clone() } else { String::new() },
+                "intervalSecs": p.interval_secs,
                 "injectGroups": p.inject_groups,
                 "lastUpdatedUnix": p.last_updated_unix, "lastError": p.last_error,
-                "summary": crate::profile::profile_summary(&p.content)
+                "summary": crate::profile::profile_summary_with_state(&p.content, state)
                     .unwrap_or_else(|e| json!({"error": e})),
             })).collect::<Vec<_>>() })),
         ("POST", ["profiles", "validate"]) => {
             let content = body["content"].as_str().ok_or_else(|| bad("缺少 content"))?;
-            crate::profile::profile_summary(content).map_err(bad)
+            crate::profile::profile_summary_with_state(content, state).map_err(bad)
         }
         ("POST", ["profiles"]) => {
             let mut profile: ProfileFile = serde_json::from_value(body.clone())
@@ -734,11 +1152,11 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 return Err(bad("请上传 YAML 内容或提供订阅 URL"));
             }
             if profile.content.is_empty() && !profile.url.is_empty() {
-                profile.content = fetch_url(&profile.url).map_err(|e| (502, e))?;
+                profile.content = fetch_url(&normalize_url_scheme(&profile.url)).map_err(|e| (502, e))?;
                 profile.source = "url".into();
                 profile.last_updated_unix = Some(now_unix());
             }
-            let summary = crate::profile::profile_summary(&profile.content).map_err(bad)?;
+            let summary = crate::profile::profile_summary_with_state(&profile.content, state).map_err(bad)?;
             if profile.id.is_empty() { profile.id = new_id("prof"); }
             if profile.name.is_empty() { profile.name = profile.filename.clone(); }
             let activate = body["activate"].as_bool().unwrap_or(false);
@@ -748,10 +1166,12 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 if activate { s.active_profile_id = Some(id.clone()); }
                 Ok(())
             }).map_err(bad)?;
-            if activate { let _ = app.reload_cores(); }
-            Ok(json!({"ok": true, "id": id, "summary": summary}))
+            let v = json!({"ok": true, "id": id, "summary": summary});
+            Ok(if activate { with_reload(app, v) } else { v })
         }
+        // Full profile YAML contains subscription URLs/node passwords.
         ("GET", ["profiles", id]) => {
+            if !is_admin { return Err(forbidden("只读账号不能查看 YAML 全文")); }
             let p = state.profiles.iter().find(|p| p.id == *id)
                 .ok_or_else(|| not_found("YAML 配置文件不存在"))?;
             Ok(json!({"id": p.id, "name": p.name, "filename": p.filename,
@@ -759,7 +1179,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 "intervalSecs": p.interval_secs,
                 "lastUpdatedUnix": p.last_updated_unix, "lastError": p.last_error,
                 "content": p.content,
-                "summary": crate::profile::profile_summary(&p.content)
+                "summary": crate::profile::profile_summary_with_state(&p.content, state)
                     .unwrap_or_else(|e| json!({"error": e}))}))
         }
         ("PUT", ["profiles", id]) => {
@@ -767,7 +1187,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 .map_err(|e| bad(e.to_string()))?;
             normalize_groups(&mut profile.inject_groups);
             if !profile.content.is_empty() {
-                crate::profile::profile_summary(&profile.content).map_err(bad)?;
+                crate::profile::profile_summary_with_state(&profile.content, state).map_err(bad)?;
             }
             app.store.update(|s| {
                 let slot = s.profiles.iter_mut().find(|p| p.id == *id)
@@ -775,8 +1195,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 if profile.content.is_empty() { profile.content = slot.content.clone(); }
                 profile.id = id.to_string(); *slot = profile; Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("DELETE", ["profiles", id]) => {
             app.store.update(|s| {
@@ -784,8 +1203,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 if s.active_profile_id.as_deref() == Some(id) { s.active_profile_id = None; }
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("POST", ["profiles", id, "activate"]) => {
             if !state.profiles.iter().any(|p| p.id == *id) {
@@ -793,13 +1211,14 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             }
             app.store.update(|s| { s.active_profile_id = Some(id.to_string()); Ok(()) })
                 .map_err(bad)?;
-            let validation = app.reload_cores().map_err(bad)?;
-            Ok(json!({"ok": true, "activeProfileId": id, "validation": validation}))
+            // Activation is already saved: a reload failure is a
+            // reloadError on the success response (with_reload), not
+            // an HTTP error claiming activation did not happen.
+            Ok(with_reload(app, json!({"ok": true, "activeProfileId": id})))
         }
         ("POST", ["profiles", "deactivate"]) => {
             app.store.update(|s| { s.active_profile_id = None; Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true, "activeProfileId": Value::Null}))
+            Ok(with_reload(app, json!({"ok": true, "activeProfileId": Value::Null})))
         }
         ("POST", ["profiles", id, "refresh"]) => {
             let profile = state.profiles.iter().find(|p| p.id == *id)
@@ -807,8 +1226,8 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             if profile.url.is_empty() {
                 return Err(bad("该文件不是 URL 订阅，无法在线更新；请重新上传"));
             }
-            let content = fetch_url(&profile.url).map_err(|e| (502, e))?;
-            let summary = crate::profile::profile_summary(&content).map_err(bad)?;
+            let content = fetch_url(&normalize_url_scheme(&profile.url)).map_err(|e| (502, e))?;
+            let summary = crate::profile::profile_summary_with_state(&content, state).map_err(bad)?;
             app.store.update(|s| {
                 if let Some(slot) = s.profiles.iter_mut().find(|p| p.id == *id) {
                     slot.content = content;
@@ -817,16 +1236,14 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 }
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true, "summary": summary}))
+            Ok(with_reload(app, json!({"ok": true, "summary": summary})))
         }
         ("POST", ["groups"]) => {
             let mut g: PolicyGroup = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
             if g.id.is_empty() { g.id = new_id("g"); }
             app.store.update(|s| { s.groups.push(g); Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("PUT", ["groups", id]) => {
             let mut g: PolicyGroup = serde_json::from_value(body.clone())
@@ -848,8 +1265,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 }
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("DELETE", ["groups", id]) => {
             app.store.update(|s| {
@@ -863,34 +1279,43 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 }
                 Ok(())
             }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("PUT", ["groups", name, "select"]) => {
             let member = body["member"].as_str().ok_or_else(|| bad("缺少 member"))?.to_string();
-            app.store.update(|s| {
-                if let Some(g) = s.groups.iter_mut().find(|g| g.name == *name) {
-                    g.selected = Some(member.clone());
-                }
-                Ok(())
-            }).map_err(bad)?;
+            // Switch in Concord first and check the HTTP status: an
+            // unknown group/member is a 4xx, not a success. Only then
+            // persist the selection (manual groups only; a live
+            // profile group has no manual record to update, and
+            // running store validation for it could fail the request
+            // over unrelated manual-mode state).
             let payload = json!({"name": member}).to_string();
-            http_request(&ctrl, "PUT", &format!("/proxies/{}", urlencoding(name)),
-                secret_opt.as_deref(), Some(&payload)).map_err(|e| (502, e))?;
+            if let Some(e) = http_status_error(http_request(&ctrl, "PUT",
+                &format!("/proxies/{}", urlencoding(name)),
+                secret_opt.as_deref(), Some(&payload))) {
+                return Err((502, format!("切换策略组失败: {e}")));
+            }
+            if state.groups.iter().any(|g| g.name == *name) {
+                app.store.update(|s| {
+                    if let Some(g) = s.groups.iter_mut().find(|g| g.name == *name) {
+                        g.selected = Some(member.clone());
+                    }
+                    Ok(())
+                }).map_err(|e| bad(format!(
+                    "已在核心切换，但保存选择失败: {e}")))?;
+            }
             Ok(json!({"ok": true, "group": name, "member": member}))
         }
         ("PUT", ["rules"]) => {
             let rules: Vec<String> = serde_json::from_value(body["rules"].clone())
                 .map_err(|e| bad(e.to_string()))?;
             app.store.update(|s| { s.rules = rules; Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true, "effective": crate::concord::effective_rules(&app.store.snapshot())}))
+            Ok(with_reload(app, json!({"ok": true, "effective": crate::concord::effective_rules(&app.store.snapshot())})))
         }
         ("PUT", ["dns"]) => {
             let dns: DnsConfig = serde_json::from_value(body.clone()).map_err(|e| bad(e.to_string()))?;
             app.store.update(|s| { s.dns = dns; Ok(()) }).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            Ok(with_reload(app, json!({"ok": true})))
         }
         ("PUT", ["settings"]) => {
             let mut settings: RouterSettings = serde_json::from_value(body.clone())
@@ -900,6 +1325,12 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             if body.get("yamabikoThreads").is_none() {
                 settings.yamabiko_threads = state.settings.yamabiko_threads;
             }
+            // Core bin paths are managed by the core updater, never by
+            // the settings form: a page loaded before a core update
+            // would otherwise write the old bin path back on save and
+            // silently downgrade the core on next restart.
+            settings.concord_bin = state.settings.concord_bin.clone();
+            settings.yamabiko_bin = state.settings.yamabiko_bin.clone();
             let threads_changed =
                 state.settings.yamabiko_threads != settings.yamabiko_threads;
             let controller_changed =
@@ -919,28 +1350,43 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
             normalized.yamabiko_threads = state.settings.yamabiko_threads;
             let adaptive_only = normalized == state.settings;
             app.store.update(|s| { s.settings = settings; Ok(()) }).map_err(bad)?;
+            // Settings are saved; apply failures surface as reloadError
+            // (see with_reload) instead of being swallowed.
+            let mut apply_err: Option<String> = None;
             if adaptive_only {
                 // take effect on next adaptive tick, nothing to restart
             } else if controller_changed {
                 // Controller bind changes need a Concord restart to take effect.
                 let fresh = app.store.snapshot();
-                let _ = app.cores.lock().unwrap().restart_concord(&fresh);
-            } else {
-                let _ = app.reload_cores();
+                if let Err(e) = app.cores.lock().unwrap().restart_concord(&fresh) {
+                    apply_err = Some(e);
+                }
+            } else if let Err(e) = app.reload_cores() {
+                apply_err = Some(e);
             }
             if threads_changed {
                 // GOMAXPROCS is read at process start: restart running
                 // yamabiko now; sleeping nodes get it on next wake.
                 let fresh = app.store.snapshot();
-                app.cores.lock().unwrap().restart_running_yamabiko(&fresh);
+                if let Err(e) = app.cores.lock().unwrap()
+                    .restart_running_yamabiko(&fresh, false) {
+                    apply_err = apply_err.or(Some(e));
+                }
             }
-            Ok(json!({"ok": true}))
+            let mut v = json!({"ok": true});
+            if let Some(e) = apply_err { v["reloadError"] = json!(e); }
+            Ok(v)
         }
         ("POST", ["auth", "password"]) => {
             let pw = body["password"].as_str().unwrap_or("");
             if pw.len() < 10 { return Err(bad("密码至少 10 位")); }
             let hash = crate::auth::hash_password(pw);
+            // Only the two known roles: anything else must not fall
+            // through to overwriting the admin hash.
             let which = body["which"].as_str().unwrap_or("admin").to_string();
+            if which != "admin" && which != "viewer" {
+                return Err(bad("which 必须是 admin 或 viewer"));
+            }
             app.store.update(|s| {
                 if which == "viewer" { s.viewer_password_hash = hash; }
                 else { s.admin_password_hash = hash; }
@@ -951,15 +1397,25 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState) -> ApiResult {
                 .retain(|_, (role, _)| role != &which);
             Ok(json!({"ok": true}))
         }
-        ("GET", ["backup"]) => Ok(json!({"backup": app.store.backup_json().map_err(bad)?})),
+        // Backup contains every credential + password hashes; the
+        // rendered config embeds node passwords and the controller
+        // secret. Admin only (viewer GETs are otherwise allowed).
+        ("GET", ["backup"]) => {
+            if !is_admin { return Err(forbidden("只读账号不能导出备份")); }
+            Ok(json!({"backup": app.store.backup_json().map_err(bad)?}))
+        }
         ("POST", ["backup", "restore"]) => {
             let text = body["backup"].as_str().ok_or_else(|| bad("缺少 backup"))?;
             app.store.restore_json(text).map_err(bad)?;
-            let _ = app.reload_cores();
-            Ok(json!({"ok": true}))
+            // Restore may replace password hashes: every existing
+            // session (including this one) must re-login.
+            app.sessions.lock().unwrap().clear();
+            Ok(with_reload(app, json!({"ok": true, "relogin": true})))
         }
-        ("GET", ["config", "concord.yaml"]) => Ok(json!({
-            "yaml": crate::concord::render_concord_yaml(state).map_err(bad)? })),
+        ("GET", ["config", "concord.yaml"]) => {
+            if !is_admin { return Err(forbidden("只读账号不能查看完整配置")); }
+            Ok(json!({ "yaml": crate::concord::render_concord_yaml(state).map_err(bad)? }))
+        }
         _ => Err(not_found(format!("未知接口: {method} {}", req.path))),
     }
 }
@@ -970,19 +1426,37 @@ fn urlencoding(s: &str) -> String {
 
 // ---------- WebSocket (RFC 6455, server->client text frames) ----------
 fn handle_ws(app: &Arc<App>, req: &Request, stream: &mut TcpStream) {
-    if app.role(req).is_none() {
+    let Some(token) = App::token_of(req) else {
+        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    if app.session_role(&token).is_none() {
         let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         return;
     }
     let key = req.headers.get("sec-websocket-key").cloned().unwrap_or_default();
     let accept = STANDARD.encode(Sha1::digest(
         format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+    // Write timeout as well as read: a client that stops reading
+    // (dead Wi-Fi, suspended tab) must not pin this connection
+    // thread — and one of the 64 connection slots — forever on a
+    // metrics push. 10s is far above a LAN push of this size.
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
         Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     if stream.write_all(head.as_bytes()).is_err() { return; }
     stream.set_read_timeout(Some(Duration::from_millis(200))).ok();
     let mut buf = [0u8; 2048];
+    let mut pending: Vec<u8> = Vec::new();
     loop {
+        // Re-validate every push: an expired/logged-out/password-
+        // changed session must stop receiving metrics, and closing
+        // the panel (bare-core) ends the stream too.
+        if app.session_role(&token).is_none()
+            || !app.store.snapshot().settings.panel_enabled {
+            let _ = stream.write_all(&[0x88, 0x00]); // close frame
+            return;
+        }
         let payload = serde_json::to_string(&app.metrics()).unwrap_or_else(|_| "{}".into());
         if ws_send_text(stream, &payload).is_err() { return; }
         // Drain client frames (ping/close) for ~1s between pushes.
@@ -990,11 +1464,49 @@ fn handle_ws(app: &Arc<App>, req: &Request, stream: &mut TcpStream) {
             match stream.read(&mut buf) {
                 Ok(0) => return,
                 Ok(n) => {
-                    if n >= 2 {
-                        let opcode = buf[0] & 0x0f;
-                        if opcode == 8 { return; } // close
-                        if opcode == 9 { // ping -> pong
-                            let _ = stream.write_all(&[0x8a, 0x00]);
+                    pending.extend_from_slice(&buf[..n]);
+                    if pending.len() > 64 * 1024 { return; }
+                    // Parse complete frames; a read may carry several
+                    // frames or half of one. Client frames must be
+                    // masked (RFC 6455 §5.3); pong echoes ping payload.
+                    loop {
+                        if pending.len() < 2 { break; }
+                        let opcode = pending[0] & 0x0f;
+                        let masked = pending[1] & 0x80 != 0;
+                        let mut len = (pending[1] & 0x7f) as usize;
+                        let mut hdr = 2usize;
+                        if len == 126 {
+                            if pending.len() < hdr + 2 { break; }
+                            len = u16::from_be_bytes(
+                                [pending[hdr], pending[hdr + 1]]) as usize;
+                            hdr += 2;
+                        } else if len == 127 {
+                            if pending.len() < hdr + 8 { break; }
+                            len = u64::from_be_bytes(pending[hdr..hdr + 8]
+                                .try_into().unwrap()) as usize;
+                            hdr += 8;
+                        }
+                        if len > 64 * 1024 { return; }
+                        let mask_at = hdr;
+                        if masked { hdr += 4; }
+                        if pending.len() < hdr + len { break; }
+                        let mut payload: Vec<u8> = pending[hdr..hdr + len].to_vec();
+                        if masked {
+                            for (i, b) in payload.iter_mut().enumerate() {
+                                *b ^= pending[mask_at + (i % 4)];
+                            }
+                        }
+                        pending.drain(..hdr + len);
+                        if !masked { return; } // protocol error
+                        match opcode {
+                            8 => return, // close
+                            9 => { // ping -> pong with same payload
+                                if payload.len() > 125 { return; }
+                                let mut frame = vec![0x8a, payload.len() as u8];
+                                frame.extend_from_slice(&payload);
+                                if stream.write_all(&frame).is_err() { return; }
+                            }
+                            _ => {} // pong/text/binary: nothing to do
                         }
                     }
                 }
@@ -1015,4 +1527,256 @@ fn ws_send_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
     }
     frame.extend_from_slice(data);
     stream.write_all(&frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(method: &str, path: &str, peer: &str) -> Request {
+        Request { method: method.into(), path: path.into(), query: Vec::new(),
+            headers: HashMap::new(), body: Vec::new(), bearer: None,
+            peer: peer.into() }
+    }
+    fn test_app(name: &str) -> (Arc<App>, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tsurouter-server-test-{name}-{}-{}",
+            std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        (App::new(store), dir)
+    }
+    fn login_as(app: &App, token: &str, role: &str) {
+        app.sessions.lock().unwrap().insert(token.into(),
+            (role.into(), Instant::now() + Duration::from_secs(3600)));
+    }
+    /// One-shot fake Concord controller: captures the request, replies
+    /// with the given status.
+    fn fake_controller(status: u16) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = "{\"message\":\"nope\"}";
+                let _ = s.write_all(format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()).as_bytes());
+            }
+        });
+        (addr, rx)
+    }
+
+    #[test]
+    fn xff_last_entry_and_v4_mapped_normalized() {
+        let mut r = req("POST", "/api/v1/auth/login", "127.0.0.1");
+        r.headers.insert("x-forwarded-for".into(), "1.2.3.4, 5.6.7.8".into());
+        assert_eq!(client_key(&r), "5.6.7.8");
+        // Mapped form in XFF folds to IPv4.
+        r.headers.insert("x-forwarded-for".into(),
+            "1.2.3.4, ::ffff:5.6.7.8".into());
+        assert_eq!(client_key(&r), "5.6.7.8");
+        // Mapped loopback peer is still a trusted same-host proxy.
+        r.peer = "::ffff:127.0.0.1".into();
+        assert_eq!(client_key(&r), "5.6.7.8");
+        assert!(is_private_peer("::ffff:192.168.1.5"));
+        assert!(is_private_peer("::ffff:127.0.0.1"));
+        r.headers.insert("x-forwarded-proto".into(), "https".into());
+        assert!(cookie_secure(&r));
+        // Non-loopback peer: XFF is spoofable, ignored; mapped peer
+        // itself is normalized to one key.
+        r.peer = "::ffff:8.8.8.8".into();
+        assert_eq!(client_key(&r), "8.8.8.8");
+        assert!(!is_private_peer("::ffff:8.8.8.8"));
+        // Garbage last entry falls back to the peer.
+        r.peer = "127.0.0.1".into();
+        r.headers.insert("x-forwarded-for".into(), "5.6.7.8, garbage".into());
+        assert_eq!(client_key(&r), "127.0.0.1");
+    }
+
+    #[test]
+    fn login_fails_evict_oldest_not_clear_all() {
+        let now = Instant::now();
+        let mut fails: HashMap<String, (u32, Instant)> = (0..5000)
+            .map(|i| (format!("10.0.0.{i}"),
+                      (3, now - Duration::from_millis(i as u64))))
+            .collect();
+        prune_login_fails(&mut fails);
+        assert_eq!(fails.len(), 4096);
+        // Newest survive with their counters; oldest are evicted.
+        assert_eq!(fails["10.0.0.0"].0, 3);
+        assert!(fails.contains_key("10.0.0.4095"));
+        assert!(!fails.contains_key("10.0.0.4999"));
+        // Expired windows are dropped regardless of count.
+        fails.insert("old".into(), (9, now - Duration::from_secs(301)));
+        prune_login_fails(&mut fails);
+        assert!(!fails.contains_key("old"));
+    }
+
+    #[test]
+    fn path_segments_decode_after_split() {
+        assert_eq!(decode_path_segments("/api/v1/nodes/HK%2FA/delay"),
+                   vec!["nodes", "HK/A", "delay"]);
+        assert_eq!(decode_path_segments("/api/v1/groups/A%2FB/select"),
+                   vec!["groups", "A/B", "select"]);
+        // Double-encoded slash stays literal text in the name.
+        assert_eq!(decode_path_segments("/api/v1/nodes/HK%252FA/delay")[1],
+                   "HK%2FA");
+        assert_eq!(decode_path_segments("/api/v1/state"), vec!["state"]);
+    }
+
+    #[test]
+    fn conn_guard_releases_on_drop_and_panic() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g1 = ConnGuard::try_acquire(&active, 2).unwrap();
+        let g2 = ConnGuard::try_acquire(&active, 2).unwrap();
+        assert!(ConnGuard::try_acquire(&active, 2).is_none());
+        drop(g1);
+        let g3 = ConnGuard::try_acquire(&active, 2).unwrap();
+        drop(g2); drop(g3);
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Panic in the connection thread must not leak the slot.
+        let guard = ConnGuard::try_acquire(&active, 2).unwrap();
+        let joined = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("boom");
+        }).join();
+        assert!(joined.is_err());
+        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn http_status_error_checks_status() {
+        assert!(http_status_error(Ok((200, "ok".into()))).is_none());
+        assert!(http_status_error(Ok((204, String::new()))).is_none());
+        assert_eq!(http_status_error(Ok((400, "bad member".into()))).unwrap(),
+                   "HTTP 400: bad member");
+        assert_eq!(http_status_error(Ok((500, String::new()))).unwrap(),
+                   "HTTP 500");
+        assert_eq!(http_status_error(Err("conn refused".into())).unwrap(),
+                   "conn refused");
+    }
+
+    #[test]
+    fn login_malformed_json_does_not_consume_quota() {
+        let (app, dir) = test_app("login-json");
+        for _ in 0..12 {
+            let mut r = req("POST", "/api/v1/auth/login", "192.168.1.9");
+            r.body = b"{not json".to_vec();
+            assert_eq!(route(&app, &r).status, 400);
+        }
+        assert!(app.login_fails.lock().unwrap().is_empty());
+        // A real (wrong) guess still counts once.
+        let mut r = req("POST", "/api/v1/auth/login", "192.168.1.9");
+        r.body = br#"{"password":"wrong"}"#.to_vec();
+        assert_eq!(route(&app, &r).status, 401);
+        let fails = app.login_fails.lock().unwrap();
+        assert_eq!(fails["192.168.1.9"].0, 1);
+        drop(fails);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewer_cannot_read_logs_or_diagnostics() {
+        let (app, dir) = test_app("viewer-logs");
+        login_as(&app, "viewer-tok", "viewer");
+        login_as(&app, "admin-tok", "admin");
+        for path in ["/api/v1/logs", "/api/v1/system/diagnostics"] {
+            let mut r = req("GET", path, "192.168.1.9");
+            r.bearer = Some("viewer-tok".into());
+            assert_eq!(route(&app, &r).status, 403, "{path}");
+            r.bearer = Some("admin-tok".into());
+            assert_eq!(route(&app, &r).status, 200, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_activate_reload_failure_is_reload_error() {
+        let (app, dir) = test_app("activate");
+        login_as(&app, "admin-tok", "admin");
+        app.store.update(|s| {
+            s.profiles.push(ProfileFile { id: "p1".into(), name: "bad".into(),
+                content: "proxies:\n  - {name: A, type: direct}\n  - {name: A, type: direct}\nproxy-groups:\n  - {name: G, type: select, proxies: [A]}\nrules: ['MATCH,G']\n".into(),
+                ..Default::default() });
+            Ok(())
+        }).unwrap();
+        let mut r = req("POST", "/api/v1/profiles/p1/activate", "192.168.1.9");
+        r.bearer = Some("admin-tok".into());
+        r.body = b"{}".to_vec();
+        let resp = route(&app, &r);
+        // Saved activation + reloadError, not an HTTP error.
+        assert_eq!(resp.status, 200);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["activeProfileId"], "p1");
+        assert!(v["reloadError"].as_str().unwrap().contains("重名"), "{v}");
+        assert_eq!(app.store.snapshot().active_profile_id.as_deref(), Some("p1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_select_checks_status_and_slash_name() {
+        let (app, dir) = test_app("group-select");
+        login_as(&app, "admin-tok", "admin");
+        app.store.update(|s| {
+            s.groups.push(PolicyGroup { id: "g-slash".into(), name: "A/B".into(),
+                kind: "select".into(), members: vec!["DIRECT".into()],
+                ..Default::default() });
+            Ok(())
+        }).unwrap();
+        // Controller rejects (400): 502, selection not persisted, and
+        // the slash name reached Concord as one encoded segment.
+        let (addr, captured) = fake_controller(400);
+        app.store.update(|s| { s.settings.concord_controller = addr; Ok(()) })
+            .unwrap();
+        let mut r = req("PUT", "/api/v1/groups/A%2FB/select", "192.168.1.9");
+        r.bearer = Some("admin-tok".into());
+        r.body = br#"{"member":"DIRECT"}"#.to_vec();
+        assert_eq!(route(&app, &r).status, 502);
+        assert!(captured.recv().unwrap().contains("PUT /proxies/A%2FB "),
+            "slash name must stay one segment");
+        let st = app.store.snapshot();
+        assert_eq!(st.groups.iter().find(|g| g.name == "A/B").unwrap()
+            .selected, None);
+        // Controller accepts (204): selection persisted.
+        let (addr, _captured) = fake_controller(204);
+        app.store.update(|s| { s.settings.concord_controller = addr; Ok(()) })
+            .unwrap();
+        assert_eq!(route(&app, &r).status, 200);
+        let st = app.store.snapshot();
+        assert_eq!(st.groups.iter().find(|g| g.name == "A/B").unwrap()
+            .selected.as_deref(), Some("DIRECT"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_refresh_checks_status() {
+        let (app, dir) = test_app("provider-refresh");
+        login_as(&app, "admin-tok", "admin");
+        let (addr, captured) = fake_controller(500);
+        app.store.update(|s| {
+            s.settings.concord_controller = addr;
+            s.subscriptions.push(Subscription { id: "sub1".into(),
+                name: "airport".into(), url: "https://example.com/sub".into(),
+                ..Default::default() });
+            Ok(())
+        }).unwrap();
+        let mut r = req("POST", "/api/v1/subscriptions/sub1/refresh",
+                        "192.168.1.9");
+        r.bearer = Some("admin-tok".into());
+        r.body = b"{}".to_vec();
+        let resp = route(&app, &r);
+        assert_eq!(resp.status, 200);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v["reloadError"].as_str().unwrap().contains("HTTP 500"), "{v}");
+        assert!(captured.recv().unwrap()
+            .contains("PUT /providers/proxies/airport "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

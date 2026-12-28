@@ -84,67 +84,459 @@ pub(crate) fn yaml_value(v: &Value, indent: usize) -> String {
 
 /// Default rule set: LAN/private direct, optional CN direct, QUIC handling, MATCH.
 
+/// Fake-ip CIDR (v4 or v6) answers must never be pinned as a server
+/// address. The effective range comes from the active profile's
+/// dns.fake-ip-range when there is one, else the panel DNS config;
+/// the mihomo default 198.18.0.0/15 is always included as a backstop
+/// (a profile that omits the range still hijacks into it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FakeRange { v6: bool, network: u128, prefix: u32 }
+
+fn parse_fake_range(s: &str) -> Option<FakeRange> {
+    let (addr, prefix) = s.trim().split_once('/')?;
+    let ip: std::net::IpAddr = addr.trim().parse().ok()?;
+    let prefix: u32 = prefix.trim().parse().ok()?;
+    let (v6, bits, max) = match ip {
+        std::net::IpAddr::V4(v4) => (false, u32::from(v4) as u128, 32),
+        std::net::IpAddr::V6(v6) => (true, u128::from(v6), 128),
+    };
+    if prefix > max { return None; }
+    // Host bits may be set (198.18.0.1/16): mask them off.
+    Some(FakeRange { v6, network: bits & fake_mask(v6, prefix), prefix })
+}
+
+/// Prefix mask in the same bit position as the address value
+/// (v4 values live in the low 32 bits of the u128).
+fn fake_mask(v6: bool, prefix: u32) -> u128 {
+    if prefix == 0 { 0 }
+    else if v6 { u128::MAX << (128 - prefix) }
+    else { (u32::MAX << (32 - prefix)) as u128 }
+}
+
+fn is_fake_ip_in(ip: &std::net::IpAddr, ranges: &[FakeRange]) -> bool {
+    ranges.iter().any(|r| {
+        let (v6, bits) = match ip {
+            std::net::IpAddr::V4(v4) => (false, u32::from(*v4) as u128),
+            std::net::IpAddr::V6(v6) => (true, u128::from(*v6)),
+        };
+        v6 == r.v6 && bits & fake_mask(v6, r.prefix) == r.network
+    })
+}
+
+/// (TUN interface to exclude, effective fake-ip ranges) for anti-loop
+/// resolution. With an active profile the YAML's own tun.device /
+/// dns.fake-ip-range(-range6) are the effective values (zero-intrusion:
+/// panel settings do not describe that config); otherwise panel DNS.
+fn anti_loop_context(state: &AppState) -> (String, Vec<FakeRange>) {
+    let mut ranges = vec![parse_fake_range("198.18.0.0/15").unwrap()];
+    let push = |ranges: &mut Vec<FakeRange>, v: Option<&str>| {
+        if let Some(r) = v.and_then(parse_fake_range) {
+            if !ranges.contains(&r) { ranges.push(r); }
+        }
+    };
+    if let Some(profile) = state.active_profile_id.as_ref()
+        .and_then(|id| state.profiles.iter().find(|p| &p.id == id)) {
+        if let Ok(root) = crate::profile::parse_profile_yaml(&profile.content) {
+            let dns = root.get("dns");
+            push(&mut ranges, dns.and_then(|d| d.get("fake-ip-range"))
+                .and_then(|v| v.as_str()));
+            push(&mut ranges, dns.and_then(|d| d.get("fake-ip-range6"))
+                .and_then(|v| v.as_str()));
+            let tun = root.get("tun").and_then(|t| t.get("device"))
+                .and_then(|v| v.as_str()).filter(|d| !d.is_empty());
+            return (tun.unwrap_or(&state.settings.tun_device).to_string(), ranges);
+        }
+    }
+    push(&mut ranges, Some(&state.dns.fake_ip_range));
+    (state.settings.tun_device.clone(), ranges)
+}
+
 /// Resolve a tsubasa server host to IPs for the anti-loop direct rule.
 /// Domain names are queried against a public resolver directly, bypassing
 /// the system DNS that Concord's fake-ip hijack may answer with 198.18.x.x.
-fn resolve_host_ips(host: &str) -> Vec<std::net::IpAddr> {
+///
+/// The catch: with TUN auto-route + dns-hijack any:53, a plain UDP query to
+/// 223.5.5.5:53 enters our own TUN and is answered with a fake-ip, which
+/// the fake-ip filter then drops, leaving the anti-loop rule empty and
+/// yamabiko's traffic looping into the TUN. So the query socket is bound
+/// to the physical default-route interface (SO_BINDTODEVICE, best effort)
+/// so it egresses the LAN NIC and never enters the TUN; unbound UDP and
+/// TCP DNS are fallbacks. A stale non-empty cache is served rather than
+/// nothing, partial (one-family) results merge with the stale other
+/// family, and only a complete result earns the full 600s TTL.
+struct AntiLoopCacheEntry {
+    ips: Vec<std::net::IpAddr>,
+    /// Explicit next-retry instant. (Backdating `now - 540s` broke on
+    /// hosts up <540s: checked_sub failed and the entry looked fresh
+    /// for a full 600s.)
+    retry_at: std::time::Instant,
+}
+
+/// How long a resolution result may be served before re-querying.
+/// Complete+non-empty: 600s. Partial or stale-merged: short, so the
+/// missing family is retried soon instead of being pinned missing for
+/// 10 minutes. Empty (negative): 20-30s, so frequent renders during a
+/// DNS outage do not amplify into a query flood, yet recovery is fast.
+fn anti_loop_retry_delay(complete: bool, ips_empty: bool)
+    -> std::time::Duration
+{
+    use std::time::Duration;
+    match (complete, ips_empty) {
+        (true, false) => Duration::from_secs(600),
+        (true, true) => Duration::from_secs(30),
+        (false, false) => Duration::from_secs(60),
+        (false, true) => Duration::from_secs(20),
+    }
+}
+
+/// Merge per-family results with the stale cache: a family that
+/// answered (Some, possibly NODATA-empty) replaces its stale half; a
+/// family that failed (None) keeps its stale half rather than losing
+/// e.g. the IPv6 anti-loop rule because AAAA timed out once.
+fn merge_family_results(stale: &[std::net::IpAddr],
+                        a: Option<Vec<std::net::IpAddr>>,
+                        aaaa: Option<Vec<std::net::IpAddr>>)
+    -> (Vec<std::net::IpAddr>, bool)
+{
+    let complete = a.is_some() && aaaa.is_some();
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    let add = |ips: &mut Vec<std::net::IpAddr>, ip: std::net::IpAddr| {
+        if !ips.contains(&ip) { ips.push(ip); }
+    };
+    match a {
+        Some(fresh) => for ip in fresh { add(&mut ips, ip); },
+        None => for ip in stale.iter().filter(|i| i.is_ipv4()) { add(&mut ips, *ip); },
+    }
+    match aaaa {
+        Some(fresh) => for ip in fresh { add(&mut ips, ip); },
+        None => for ip in stale.iter().filter(|i| i.is_ipv6()) { add(&mut ips, *ip); },
+    }
+    (ips, complete)
+}
+
+fn resolve_host_ips(host: &str, exclude_iface: &str, fake_ranges: &[FakeRange])
+    -> Vec<std::net::IpAddr>
+{
     if let Ok(ip) = host.parse::<std::net::IpAddr>() { return vec![ip]; }
     use std::sync::Mutex;
     static CACHE: Mutex<Option<std::collections::HashMap<String,
-        (std::time::Instant, Vec<std::net::IpAddr>)>>> = Mutex::new(None);
-    if let Ok(mut cache) = CACHE.lock() {
-        let cache = cache.get_or_insert_with(Default::default);
-        if let Some((at, ips)) = cache.get(host) {
-            // Negative results expire fast: a transient DNS failure
-            // must not leave the anti-loop rule missing for 10 minutes.
-            let ttl = if ips.is_empty() { 60 } else { 600 };
-            if at.elapsed() < std::time::Duration::from_secs(ttl) {
-                return ips.clone();
+        AntiLoopCacheEntry>>> = Mutex::new(None);
+    // Poison-tolerant: a panicked render must not wedge every later one.
+    fn lock_cache() -> std::sync::MutexGuard<'static,
+        Option<std::collections::HashMap<String, AntiLoopCacheEntry>>>
+    {
+        CACHE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    // Range/exclude changes must not serve answers filtered under the
+    // old context.
+    let key = format!("{host}|{exclude_iface}|{fake_ranges:?}");
+    let mut stale: Vec<std::net::IpAddr> = Vec::new();
+    {
+        let mut cache = lock_cache();
+        let cache = cache.get_or_insert_with(|| Default::default());
+        if let Some(entry) = cache.get(&key) {
+            if std::time::Instant::now() < entry.retry_at {
+                return entry.ips.clone(); // fresh, partial, or negative
             }
+            stale = entry.ips.clone();
         }
     }
-    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    // A and AAAA in parallel under one total deadline; each family
+    // walks bound-UDP -> unbound-UDP -> TCP within its budget.
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(4500);
+    let (tx, rx) = std::sync::mpsc::channel::<(u16, Option<Vec<std::net::IpAddr>>)>();
     for qtype in [1u16, 28] { // A, AAAA
-        for resolver in ["223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53"] {
-            if let Some(found) = dns_query(host, qtype, resolver) {
-                for ip in found { if !ips.contains(&ip) { ips.push(ip); } }
-                break;
-            }
+        let tx_family = tx.clone();
+        let host = host.to_string();
+        let exclude_iface = exclude_iface.to_string();
+        let fake_ranges = fake_ranges.to_vec();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let found = resolve_family(&host, qtype, &exclude_iface,
+                                       &fake_ranges, deadline);
+            let _ = tx_family.send((qtype, found));
+        });
+        if spawned.is_err() { let _ = tx.send((qtype, None)); }
+    }
+    drop(tx);
+    let (mut a, mut aaaa) = (None, None);
+    for _ in 0..2 {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now())
+            else { break };
+        match rx.recv_timeout(left) {
+            Ok((1, found)) => a = found,
+            Ok((_, found)) => aaaa = found,
+            Err(_) => break,
         }
     }
-    // Never pin a fake-ip answer as the server address.
-    ips.retain(|ip| !matches!(ip, std::net::IpAddr::V4(v4)
-        if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18));
-    if let Ok(mut cache) = CACHE.lock() {
-        cache.get_or_insert_with(Default::default)
-            .insert(host.to_string(), (std::time::Instant::now(), ips.clone()));
+    let (ips, complete) = merge_family_results(&stale, a, aaaa);
+    if ips.is_empty() {
+        eprintln!("tsurouter: 警告：tsubasa 服务器域名解析失败，防回环直连规则可能缺失（TUN 开启时流量可能自环），负缓存 {} 秒后重试",
+            anti_loop_retry_delay(complete, true).as_secs());
     }
+    let retry_at = std::time::Instant::now()
+        + anti_loop_retry_delay(complete, ips.is_empty());
+    lock_cache().get_or_insert_with(|| Default::default())
+        .insert(key, AntiLoopCacheEntry { ips: ips.clone(), retry_at });
     ips
 }
 
-fn dns_query(host: &str, qtype: u16, resolver: &str) -> Option<Vec<std::net::IpAddr>> {
-    use std::net::UdpSocket;
+/// One address family: device-bound UDP first (escapes TUN hijack),
+/// then unbound UDP if binding actually happened but every bound query
+/// failed (bound to a dead/wrong NIC must not be worse than unbound),
+/// then TCP (escapes a UDP-only hijack). Some = authoritative answer
+/// (empty = NODATA); None = every attempt failed/rejected.
+fn resolve_family(host: &str, qtype: u16, exclude_iface: &str,
+                  fake_ranges: &[FakeRange], deadline: std::time::Instant)
+    -> Option<Vec<std::net::IpAddr>>
+{
+    #[derive(PartialEq, Clone, Copy)]
+    enum Mode { BoundUdp, UnboundUdp, Tcp }
+    let phases: [(Mode, &[&str]); 3] = [
+        (Mode::BoundUdp, &["223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53"]),
+        (Mode::UnboundUdp, &["223.5.5.5:53", "119.29.29.29:53"]),
+        (Mode::Tcp, &["223.5.5.5:53", "119.29.29.29:53"]),
+    ];
+    let mut any_bound = false;
+    let mut truncated = false;
+    for (mode, resolvers) in phases {
+        // Bound attempts that never actually bound were already
+        // unbound queries; repeating them only amplifies. A truncated
+        // UDP answer will truncate unbound too: skip to TCP.
+        if mode == Mode::UnboundUdp && (!any_bound || truncated) { continue; }
+        for resolver in resolvers {
+            let left = deadline.checked_duration_since(std::time::Instant::now())?;
+            if left < std::time::Duration::from_millis(50) { return None; }
+            let timeout = left.min(std::time::Duration::from_millis(600));
+            let attempt = dns_query(host, qtype, resolver, mode == Mode::Tcp,
+                                    mode == Mode::BoundUdp, exclude_iface,
+                                    fake_ranges, timeout);
+            any_bound |= attempt.bound;
+            match attempt.outcome {
+                DnsOutcome::Ips(ips) => return Some(ips),
+                DnsOutcome::NoData => return Some(Vec::new()),
+                DnsOutcome::Truncated if mode != Mode::Tcp => {
+                    truncated = true;
+                    break;
+                }
+                DnsOutcome::Truncated | DnsOutcome::Fail => {}
+            }
+        }
+    }
+    None
+}
+
+/// Known tunnel interface names: a default route via one of these is
+/// not the physical NIC even when it is not our own TUN device (other
+/// cores' TUNs, WireGuard, Tailscale...). Binding DNS there would
+/// re-enter a tunnel/hijack instead of escaping it.
+fn is_known_tun_iface(name: &str, exclude: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n == exclude.to_ascii_lowercase() { return true; }
+    ["tun", "tap", "utun", "wg", "tailscale", "tsurouter", "mihomo",
+     "clash", "sing-box", "singbox", "meta", "zt"]
+        .iter().any(|p| n.starts_with(p))
+}
+
+/// Physical default-route interface from /proc/net/route text.
+/// Mihomo TUN auto-route installs policy rules and a separate table,
+/// so the main table's default route still points at the LAN NIC even
+/// while the TUN is up. Only a true default counts: Destination AND
+/// Mask both 0.0.0.0 (TUN split-defaults are 0.0.0.0/1 + 128.0.0.0/1,
+/// Mask 0x80000000, and must not win on metric).
+fn parse_physical_default_iface(text: &str, exclude: &str,
+                                fake_ranges: &[FakeRange]) -> Option<String>
+{
+    let mut best: Option<(u32, String)> = None;
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" { continue; }
+        if is_known_tun_iface(f[0], exclude) { continue; }
+        let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
+        if flags & 0x1 == 0 { continue; } // RTF_UP
+        // Gateway is little-endian hex; a fake-ip gateway means this
+        // "default" is the TUN itself, not the physical NIC.
+        if let Ok(gw) = u32::from_str_radix(f[2], 16) {
+            let ip = std::net::Ipv4Addr::from(gw.to_le_bytes());
+            if is_fake_ip_in(&ip.into(), fake_ranges) { continue; }
+        }
+        let metric: u32 = f[6].parse().unwrap_or(u32::MAX);
+        if best.as_ref().map(|(m, _)| metric < *m).unwrap_or(true) {
+            best = Some((metric, f[0].to_string()));
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+#[cfg(target_os = "linux")]
+fn physical_default_iface(exclude: &str, fake_ranges: &[FakeRange])
+    -> Option<String>
+{
+    parse_physical_default_iface(
+        &std::fs::read_to_string("/proc/net/route").ok()?, exclude, fake_ranges)
+}
+
+/// Rate-limited (1/min) bind-failure log: bind is attempted per query,
+/// an unthrottled eprintln would flood the journal during an outage.
+fn log_bind_failure(msg: String) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+        .unwrap_or(true) {
+        *last = Some(std::time::Instant::now());
+        eprintln!("tsurouter: 警告：防回环 DNS 绑物理网卡失败（{msg}），将回退未绑定查询，TUN 开启时可能拿到 fake-ip");
+    }
+}
+
+/// Best-effort SO_BINDTODEVICE so the DNS query egresses the physical NIC
+/// and is not captured by our own TUN / dns-hijack. Needs CAP_NET_RAW
+/// (normally held by root in the LXC). Returns whether the socket is
+/// actually bound, so the caller can supplement with unbound queries
+/// when every bound attempt fails.
+#[cfg(target_os = "linux")]
+fn bind_to_physical_iface(fd: std::os::unix::io::RawFd, exclude: &str,
+                          fake_ranges: &[FakeRange]) -> bool
+{
+    let Some(iface) = physical_default_iface(exclude, fake_ranges) else {
+        log_bind_failure("未找到物理默认路由网卡".into());
+        return false;
+    };
+    if iface.len() >= 16 {
+        log_bind_failure(format!("网卡名过长: {iface}"));
+        return false;
+    }
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32,
+                      val: *const std::ffi::c_void, len: u32) -> i32;
+    }
+    let mut name = [0u8; 16];
+    name[..iface.len()].copy_from_slice(iface.as_bytes());
+    // SOL_SOCKET=1, SO_BINDTODEVICE=25
+    let rc = unsafe {
+        setsockopt(fd, 1, 25, name.as_ptr() as *const std::ffi::c_void,
+                   name.len() as u32)
+    };
+    if rc != 0 {
+        log_bind_failure(format!("{iface}: {}", std::io::Error::last_os_error()));
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, PartialEq)]
+enum DnsOutcome {
+    Ips(Vec<std::net::IpAddr>),
+    /// Authoritative empty answer (NODATA): family has no addresses.
+    NoData,
+    /// TC bit set: answer truncated, retry over TCP.
+    Truncated,
+    /// Rejected/failed: RCODE!=0, fake-ip-only, malformed, timeout...
+    Fail,
+}
+struct DnsAttempt { outcome: DnsOutcome, bound: bool }
+
+#[allow(clippy::too_many_arguments)]
+fn dns_query(host: &str, qtype: u16, resolver: &str, tcp: bool, bind: bool,
+             exclude_iface: &str, fake_ranges: &[FakeRange],
+             timeout: std::time::Duration) -> DnsAttempt
+{
+    let fail = DnsAttempt { outcome: DnsOutcome::Fail, bound: false };
+    let _ = (exclude_iface, bind); // only used on Linux (SO_BINDTODEVICE)
+    // Random transaction id (time + pid + address entropy); the reply's
+    // id AND question are validated, stray datagrams are skipped until
+    // the deadline instead of failing the query.
+    let txid: u16 = {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64).unwrap_or(0));
+        h.write_u32(std::process::id());
+        (h.finish() & 0xffff) as u16
+    };
     let mut pkt = Vec::new();
-    pkt.extend_from_slice(&[0x54, 0x52, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
     for label in host.trim_end_matches('.').split('.') {
-        if label.is_empty() || label.len() > 63 { return None; }
+        if label.is_empty() || label.len() > 63 { return fail; }
         pkt.push(label.len() as u8);
         pkt.extend_from_slice(label.as_bytes());
     }
     pkt.push(0);
     pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.set_read_timeout(Some(std::time::Duration::from_millis(1500))).ok()?;
-    sock.connect(resolver).ok()?;
-    sock.send(&pkt).ok()?;
-    let mut buf = [0u8; 2048];
-    let n = sock.recv(&mut buf).ok()?;
-    let buf = &buf[..n];
-    if buf.len() < 12 { return None; }
-    // Transaction id + QR bit: ignore stray/spoofed datagrams.
-    if buf[0] != 0x54 || buf[1] != 0x52 || buf[2] & 0x80 == 0 { return None; }
+    let mut bound = false;
+    let buf: Vec<u8> = if tcp {
+        use std::io::{Read, Write};
+        let Some(addr) = resolver.parse::<std::net::SocketAddr>().ok()
+            else { return fail };
+        // std has no pre-connect bind for TCP, so this path cannot be
+        // pinned to the physical NIC; it only escapes a UDP-only
+        // dns-hijack. The device-bound UDP query above is primary.
+        let Ok(sock) = std::net::TcpStream::connect_timeout(&addr, timeout)
+            else { return fail };
+        if sock.set_read_timeout(Some(timeout)).is_err() { return fail; }
+        let mut sock = sock;
+        if sock.write_all(&(pkt.len() as u16).to_be_bytes()).is_err()
+            || sock.write_all(&pkt).is_err() { return fail; }
+        let mut len = [0u8; 2];
+        if sock.read_exact(&mut len).is_err() { return fail; }
+        let n = u16::from_be_bytes(len) as usize;
+        if n == 0 || n > 8192 { return fail; }
+        let mut buf = vec![0u8; n];
+        if sock.read_exact(&mut buf).is_err() { return fail; }
+        buf
+    } else {
+        use std::net::UdpSocket;
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return fail };
+        #[cfg(target_os = "linux")]
+        if bind {
+            use std::os::unix::io::AsRawFd;
+            bound = bind_to_physical_iface(sock.as_raw_fd(), exclude_iface,
+                                           fake_ranges);
+        }
+        if sock.set_read_timeout(Some(timeout)).is_err()
+            || sock.connect(resolver).is_err()
+            || sock.send(&pkt).is_err() {
+            return DnsAttempt { outcome: DnsOutcome::Fail, bound };
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let mut buf = [0u8; 2048];
+            let Ok(n) = sock.recv(&mut buf) else {
+                return DnsAttempt { outcome: DnsOutcome::Fail, bound };
+            };
+            let candidate = &buf[..n];
+            if dns_reply_matches(candidate, txid, host, qtype) {
+                break candidate.to_vec();
+            }
+            if std::time::Instant::now() >= deadline {
+                return DnsAttempt { outcome: DnsOutcome::Fail, bound };
+            }
+            // Stray/spoofed datagram: keep waiting for the real reply.
+            let left = deadline - std::time::Instant::now();
+            if sock.set_read_timeout(Some(left)).is_err() {
+                return DnsAttempt { outcome: DnsOutcome::Fail, bound };
+            }
+        }
+    };
+    DnsAttempt { outcome: parse_dns_reply(&buf, txid, host, qtype, fake_ranges),
+                 bound }
+}
+
+/// Validate + extract addresses from a DNS reply. RCODE!=0 (SERVFAIL,
+/// NXDOMAIN, REFUSED...) and TC (truncated) are rejected, never read
+/// as "no addresses"; fake-ip answers are dropped, and an all-fake or
+/// CNAME-only reply counts as failure so the caller tries elsewhere.
+fn parse_dns_reply(buf: &[u8], txid: u16, host: &str, qtype: u16,
+                   fake_ranges: &[FakeRange]) -> DnsOutcome
+{
+    if !dns_reply_matches(buf, txid, host, qtype) { return DnsOutcome::Fail; }
+    if buf[3] & 0x0f != 0 { return DnsOutcome::Fail; } // RCODE
+    if buf[2] & 0x02 != 0 { return DnsOutcome::Truncated; } // TC
     let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
     let mut pos = 12usize;
@@ -156,27 +548,67 @@ fn dns_query(host: &str, qtype: u16, resolver: &str) -> Option<Vec<std::net::IpA
             pos += 1 + len;
         }
     };
-    for _ in 0..qd { pos = skip_name(pos)? + 4; }
+    for _ in 0..qd {
+        let Some(next) = skip_name(pos) else { return DnsOutcome::Fail };
+        pos = next + 4;
+    }
     let mut ips = Vec::new();
+    let mut saw_fake = false;
     for _ in 0..an {
-        pos = skip_name(pos)?;
-        if pos + 10 > buf.len() { break; }
+        let Some(next) = skip_name(pos) else { return DnsOutcome::Fail };
+        pos = next;
+        if pos + 10 > buf.len() { return DnsOutcome::Fail; }
         let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
         let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
-        let rdata = buf.get(pos + 10..pos + 10 + rdlen)?;
-        match (rtype, rdlen) {
-            (1, 4) => ips.push(std::net::IpAddr::V4(
+        let Some(rdata) = buf.get(pos + 10..pos + 10 + rdlen)
+            else { return DnsOutcome::Fail };
+        let ip = match (rtype, rdlen) {
+            (1, 4) => Some(std::net::IpAddr::V4(
                 std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]))),
             (28, 16) => {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(rdata);
-                ips.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+                Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(ip) = ip {
+            if is_fake_ip_in(&ip, fake_ranges) { saw_fake = true; }
+            else if !ips.contains(&ip) { ips.push(ip); }
         }
         pos += 10 + rdlen;
     }
-    Some(ips)
+    if !ips.is_empty() { return DnsOutcome::Ips(ips); }
+    if an == 0 && !saw_fake { return DnsOutcome::NoData; }
+    DnsOutcome::Fail
+}
+
+/// Reply must carry our transaction id, QR=1, opcode=0, and echo the
+/// exact question (qname case-insensitively, qtype, qclass=IN).
+fn dns_reply_matches(buf: &[u8], txid: u16, host: &str, qtype: u16) -> bool {
+    if buf.len() < 12 { return false; }
+    if u16::from_be_bytes([buf[0], buf[1]]) != txid || buf[2] & 0x80 == 0
+        || buf[2] & 0x78 != 0 {
+        return false;
+    }
+    if u16::from_be_bytes([buf[4], buf[5]]) != 1 { return false; }
+    let mut pos = 12usize;
+    let mut labels: Vec<String> = Vec::new();
+    loop {
+        let Some(&len) = buf.get(pos) else { return false };
+        if len == 0 { pos += 1; break; }
+        if len & 0xc0 != 0 { return false; } // question name is never compressed
+        let start = pos + 1;
+        let Some(bytes) = buf.get(start..start + len as usize) else { return false };
+        labels.push(String::from_utf8_lossy(bytes).to_lowercase());
+        pos = start + len as usize;
+    }
+    if labels.join(".") != host.trim_end_matches('.').to_lowercase() { return false; }
+    match buf.get(pos..pos + 4) {
+        Some(q) => u16::from_be_bytes([q[0], q[1]]) == qtype
+            && u16::from_be_bytes([q[2], q[3]]) == 1,
+        None => false,
+    }
 }
 
 /// Anti-loop rules: yamabiko's own UDP to each tsubasa server must go
@@ -184,12 +616,13 @@ fn dns_query(host: &str, qtype: u16, resolver: &str) -> Option<Vec<std::net::IpA
 /// (/32 and /128), prepended to the profile's rules at render time;
 /// the user's YAML file itself is not modified.
 pub fn anti_loop_rules(state: &AppState) -> Vec<String> {
+    let (exclude_iface, fake_ranges) = anti_loop_context(state);
     let mut rules: Vec<String> = Vec::new();
     for node in state.tsubasa_nodes.iter().filter(|n| n.enabled) {
         let host = node.server.rsplit_once(':')
             .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
             .unwrap_or(&node.server);
-        for ip in resolve_host_ips(host) {
+        for ip in resolve_host_ips(host, &exclude_iface, &fake_ranges) {
             let rule = match ip {
                 std::net::IpAddr::V4(v4) => format!("IP-CIDR,{v4}/32,DIRECT,no-resolve"),
                 std::net::IpAddr::V6(v6) => format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve"),
@@ -220,8 +653,11 @@ pub fn effective_rules(state: &AppState) -> Vec<String> {
         rules.push("GEOSITE,cn,DIRECT".into());
         rules.push("GEOIP,CN,DIRECT".into());
     }
-    let target = if state.groups.iter().any(|g| g.name == "PROXY") { "PROXY" }
-        else { state.groups.first().map(|g| g.name.as_str()).unwrap_or("DIRECT") };
+    // No groups at all: render synthesizes a PROXY select group, so MATCH
+    // must point at it instead of silently bypassing every node.
+    let target = if state.groups.iter().any(|g| g.name == "PROXY") || state.groups.is_empty() {
+        "PROXY"
+    } else { state.groups.first().map(|g| g.name.as_str()).unwrap_or("DIRECT") };
     rules.push(format!("MATCH,{target}"));
     rules
 }
@@ -272,13 +708,23 @@ pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
         .iter().find(|c| state.groups.iter().any(|g| &g.name == *c))
         .map(|s| s.to_string())
         .or_else(|| state.groups.iter().find(|g| g.kind == "select")
-            .map(|g| g.name.clone()));
+            .map(|g| g.name.clone()))
+        // Only url-test/fallback groups exist: inject into the first one
+        // rather than nowhere (silently unselectable nodes).
+        .or_else(|| state.groups.first().map(|g| g.name.clone()));
     let mut groups: Vec<Value> = Vec::new();
     for g in &state.groups {
         let mut members: Vec<String> = Vec::new();
         let mut use_providers: Vec<String> = Vec::new();
         for m in &g.members {
-            if let Some(p) = m.strip_prefix("provider:") { use_providers.push(p.to_string()); }
+            if let Some(p) = m.strip_prefix("provider:") {
+                // A disabled/deleted subscription renders no provider;
+                // keeping it in `use:` would make Concord reject the
+                // whole config. (validate() rejects unknown names.)
+                if providers.contains_key(p) && !use_providers.contains(&p.to_string()) {
+                    use_providers.push(p.to_string());
+                }
+            }
             else if live.contains(m) && !members.contains(m) { members.push(m.clone()); }
         }
         // Per-node injection: explicit groups, or auto main group when
@@ -315,6 +761,17 @@ pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
             obj.insert("lazy".into(), json!(true));
         }
         groups.push(Value::Object(obj));
+    }
+    if groups.is_empty() {
+        // All groups deleted: synthesize PROXY (MATCH already targets it)
+        // so nodes stay selectable instead of vanishing from the config.
+        let mut members: Vec<String> = state.proxy_nodes.iter().filter(|n| n.enabled)
+            .map(|n| n.name.clone())
+            .chain(state.tsubasa_nodes.iter().filter(|n| n.enabled
+                && n.inject_groups.is_empty()).map(|n| n.name.clone()))
+            .collect();
+        members.push("DIRECT".into());
+        groups.push(json!({"name": "PROXY", "type": "select", "proxies": members}));
     }
     let dns = &state.dns;
     let mut dns_obj = serde_json::Map::new();
@@ -377,9 +834,29 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
     let a = &node.advanced;
     if let Some(raw) = &a.raw_toml {
         if !raw.trim().is_empty() {
-            // Advanced escape hatch (like TsuXray's full TOML editor): the panel
-            // still owns the listen/control/metrics lines appended at the end.
-            return format!("{raw}\n\n# --- managed by TsuRouter ---\nsocks-listen = \"127.0.0.1:{}\"\ncontrol = \"127.0.0.1:{}\"\nmetrics = \"127.0.0.1:{}\"\n",
+            // Advanced escape hatch (like TsuXray's full TOML editor): the
+            // panel still owns socks-listen/control/metrics. They are
+            // PREPENDED (top-level keys must precede any [section]; the
+            // old append landed them inside the raw file's last section)
+            // and the raw file's own top-level copies are stripped, or
+            // TOML would reject the duplicate keys.
+            let mut body = String::new();
+            let mut in_section = false;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.starts_with('[') { in_section = true; }
+                if !in_section {
+                    let key = t.split('=').next().unwrap_or("")
+                        .trim().trim_matches('"').trim_matches('\'');
+                    if ["socks-listen", "control", "metrics"].contains(&key)
+                        && t.contains('=') {
+                        continue;
+                    }
+                }
+                body.push_str(line);
+                body.push('\n');
+            }
+            return format!("# --- managed by TsuRouter ---\nsocks-listen = \"127.0.0.1:{}\"\ncontrol = \"127.0.0.1:{}\"\nmetrics = \"127.0.0.1:{}\"\n\n{body}",
                 ep.internal_socks_port, ep.control_port, ep.metrics_port);
         }
     }
@@ -482,23 +959,37 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
 /// panel can show and apply; TsuRouter never applies it silently.
 pub fn transparent_plan(state: &AppState) -> BTreeMap<String, String> {
     let s = &state.settings;
-    let lan = s.lan_cidrs.join(", ");
+    // Redirect to the configured DNS listen port, not a hardcoded 1053.
+    let dns_port = state.dns.listen.rsplit(':').next()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0).unwrap_or(1053);
+    // Empty lan_cidrs must not render the illegal `ip saddr { }`; omit
+    // the LAN-scoped rules entirely and say so in the plan text.
+    let lan_rules = if s.lan_cidrs.is_empty() {
+        "    # lan_cidrs 为空：已省略 LAN 转发/DNS 重定向规则，请先在面板填写局域网网段\n".to_string()
+    } else {
+        let lan = s.lan_cidrs.join(", ");
+        format!("    ip saddr {{ {lan} }} oifname \"{dev}\" accept\n", dev = s.tun_device)
+    };
+    let dns_rules = if s.lan_cidrs.is_empty() {
+        String::new()
+    } else {
+        let lan = s.lan_cidrs.join(", ");
+        format!("    ip saddr {{ {lan} }} udp dport 53 redirect to :{dns_port}\n    ip saddr {{ {lan} }} tcp dport 53 redirect to :{dns_port}\n")
+    };
     let mut m = BTreeMap::new();
     m.insert("sysctl".into(), "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\nnet.ipv4.conf.all.rp_filter=2\n".into());
     m.insert("nftables".into(), format!(r#"table inet tsurouter {{
   chain forward {{
     type filter hook forward priority 0; policy accept;
     ct state established,related accept
-    ip saddr {{ {lan} }} oifname "{dev}" accept
-    iifname "{dev}" ct state established,related accept
+{lan_rules}    iifname "{dev}" ct state established,related accept
   }}
   chain prerouting {{
     type nat hook prerouting priority dstnat; policy accept;
     # DNS anti-leak: LAN DNS (any resolver) is hijacked by Concord TUN dns-hijack;
     # this rule is a belt-and-braces redirect to the local DNS listener.
-    ip saddr {{ {lan} }} udp dport 53 redirect to :1053
-    ip saddr {{ {lan} }} tcp dport 53 redirect to :1053
-  }}
+{dns_rules}  }}
 }}
 "#, dev = s.tun_device));
     m.insert("anti-loop".into(), format!(
@@ -623,6 +1114,173 @@ mod tests {
         let toml = render_yamabiko_toml(&st.tsubasa_nodes[0], &eps[0]);
         assert!(toml.contains("transport = \"tcp\""), "{toml}");
         assert!(!toml.contains("paths ="), "{toml}");
+    }
+    #[test]
+    fn dns_reply_validation() {
+        // Build a reply echoing question a.example A.
+        let mut pkt = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        pkt.extend_from_slice(b"\x01a\x07example\x00\x00\x01\x00\x01");
+        pkt.extend_from_slice(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xcb\x00\x71\x07");
+        assert!(dns_reply_matches(&pkt, 0x1234, "a.example", 1));
+        assert!(!dns_reply_matches(&pkt, 0x9999, "a.example", 1));
+        assert!(!dns_reply_matches(&pkt, 0x1234, "b.example", 1));
+        assert!(!dns_reply_matches(&pkt, 0x1234, "a.example", 28));
+        let def = [parse_fake_range("198.18.0.0/15").unwrap()];
+        assert!(is_fake_ip_in(&"198.18.0.5".parse().unwrap(), &def));
+        assert!(!is_fake_ip_in(&"203.0.113.7".parse().unwrap(), &def));
+    }
+    #[test]
+    fn raw_toml_managed_keys_win_and_stay_top_level() {
+        let mut st = state_with_tsubasa();
+        st.tsubasa_nodes[0].advanced.raw_toml = Some(
+            "password = \"x\"\nsocks-listen = \"127.0.0.1:1\"\ncontrol = \"127.0.0.1:2\"\n\n[fec]\nenabled = true\nsocks-listen = \"keep-in-section\"\n".into());
+        let eps = tsubasa_endpoints(&st);
+        let toml = render_yamabiko_toml(&st.tsubasa_nodes[0], &eps[0]);
+        assert_eq!(toml.matches("socks-listen = \"127.0.0.1:21001\"").count(), 1, "{toml}");
+        assert!(!toml.contains("127.0.0.1:1\""), "{toml}");
+        assert!(toml.contains("keep-in-section"), "{toml}");
+        // Managed keys precede the first section header.
+        assert!(toml.find("socks-listen").unwrap() < toml.find("[fec]").unwrap(), "{toml}");
+    }
+    #[test]
+    fn transparent_plan_dns_port_and_empty_lan() {
+        let mut st = AppState::default();
+        st.dns.listen = "0.0.0.0:5353".into();
+        let plan = transparent_plan(&st);
+        assert!(plan["nftables"].contains("redirect to :5353"), "{}", plan["nftables"]);
+        st.settings.lan_cidrs.clear();
+        let plan = transparent_plan(&st);
+        assert!(!plan["nftables"].contains("{ }"), "{}", plan["nftables"]);
+        assert!(plan["nftables"].contains("lan_cidrs 为空"));
+    }
+    #[test]
+    fn dns_rcode_tc_and_fake_rejected() {
+        let ranges = vec![parse_fake_range("198.18.0.0/15").unwrap(),
+                          parse_fake_range("28.0.0.0/8").unwrap()];
+        let build = |flags: [u8; 2], an: u16, answer: &[u8]| {
+            let mut pkt = vec![0x12, 0x34, flags[0], flags[1], 0, 1,
+                               (an >> 8) as u8, an as u8, 0, 0, 0, 0];
+            pkt.extend_from_slice(b"\x01a\x07example\x00\x00\x01\x00\x01");
+            pkt.extend_from_slice(answer);
+            pkt
+        };
+        let a_rec = |ip: [u8; 4]| {
+            let mut r = vec![0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4];
+            r.extend_from_slice(&ip); r
+        };
+        // Normal answer.
+        let ok = build([0x81, 0x80], 1, &a_rec([203, 0, 113, 7]));
+        assert_eq!(parse_dns_reply(&ok, 0x1234, "a.example", 1, &ranges),
+            DnsOutcome::Ips(vec!["203.0.113.7".parse().unwrap()]));
+        // RCODE SERVFAIL / NXDOMAIN rejected, not read as NODATA.
+        for rcode in [2u8, 3, 5] {
+            let p = build([0x81, 0x80 | rcode], 0, &[]);
+            assert_eq!(parse_dns_reply(&p, 0x1234, "a.example", 1, &ranges),
+                DnsOutcome::Fail, "rcode {rcode}");
+        }
+        // TC bit -> truncated (caller retries TCP), answers ignored.
+        let tc = build([0x83, 0x80], 1, &a_rec([203, 0, 113, 7]));
+        assert_eq!(parse_dns_reply(&tc, 0x1234, "a.example", 1, &ranges),
+            DnsOutcome::Truncated);
+        // NODATA is authoritative-empty; fake-only (default and custom
+        // range) is failure.
+        let nodata = build([0x81, 0x80], 0, &[]);
+        assert_eq!(parse_dns_reply(&nodata, 0x1234, "a.example", 1, &ranges),
+            DnsOutcome::NoData);
+        for fake in [[198, 18, 0, 5], [28, 1, 2, 3]] {
+            let p = build([0x81, 0x80], 1, &a_rec(fake));
+            assert_eq!(parse_dns_reply(&p, 0x1234, "a.example", 1, &ranges),
+                DnsOutcome::Fail, "fake {fake:?}");
+        }
+        // Custom v6 fake range + host-bits-set v4 range parsing.
+        let r6 = parse_fake_range("fd12:3456::1/32").unwrap();
+        assert!(is_fake_ip_in(&"fd12:3456::9".parse().unwrap(), &[r6]));
+        assert!(!is_fake_ip_in(&"fd12:3457::9".parse().unwrap(),
+            &[parse_fake_range("fd12:3456::1/32").unwrap()]));
+        assert!(is_fake_ip_in(&"198.18.9.9".parse().unwrap(),
+            &[parse_fake_range("198.18.0.1/16").unwrap()]));
+        assert!(parse_fake_range("198.18.0.1/33").is_none());
+        assert!(parse_fake_range("nonsense").is_none());
+    }
+    #[test]
+    fn anti_loop_partial_merge_and_ttls() {
+        use std::time::Duration;
+        let stale: Vec<std::net::IpAddr> =
+            vec!["203.0.113.7".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        // AAAA failed: keep stale v6, take fresh v4, not complete.
+        let (ips, complete) = merge_family_results(&stale,
+            Some(vec!["203.0.113.9".parse().unwrap()]), None);
+        assert!(!complete);
+        assert!(ips.contains(&"203.0.113.9".parse().unwrap()));
+        assert!(ips.contains(&"2001:db8::1".parse().unwrap()));
+        assert!(!ips.contains(&"203.0.113.7".parse().unwrap()));
+        // Authoritative NODATA replaces its stale half.
+        let (ips, complete) = merge_family_results(&stale,
+            Some(vec![]), Some(vec!["2001:db8::2".parse().unwrap()]));
+        assert!(complete);
+        assert_eq!(ips, vec!["2001:db8::2".parse::<std::net::IpAddr>().unwrap()]);
+        // Both failed: stale served whole.
+        let (ips, complete) = merge_family_results(&stale, None, None);
+        assert!(!complete && ips.len() == 2);
+        // TTLs: only complete+non-empty earns 600s; partial short;
+        // negative 20-30s anti-amplification.
+        assert_eq!(anti_loop_retry_delay(true, false), Duration::from_secs(600));
+        assert_eq!(anti_loop_retry_delay(false, false), Duration::from_secs(60));
+        assert_eq!(anti_loop_retry_delay(false, true), Duration::from_secs(20));
+        assert_eq!(anti_loop_retry_delay(true, true), Duration::from_secs(30));
+    }
+    #[test]
+    fn physical_iface_mask_and_tun_exclusions() {
+        let ranges = vec![parse_fake_range("198.18.0.0/15").unwrap()];
+        // Header + TUN split-default (/1, mask 00000080 LE) with best
+        // metric, a tun0 true default, Meta default, fake-gateway
+        // default, and the real eth0 default: eth0 must win.
+        let text = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+            Meta 00000000 010012C6 0003 0 0 0 00000080 0 0 0\n\
+            tun0 00000000 0100A8C0 0003 0 0 0 00000000 0 0 0\n\
+            wg0 00000000 0100A8C0 0003 0 0 1 00000000 0 0 0\n\
+            eth1 00000000 010012C6 0003 0 0 1 00000000 0 0 0\n\
+            eth0 00000000 0102A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // eth1 gateway 198.18.0.1 (LE hex 010012C6) is fake -> skipped.
+        assert_eq!(parse_physical_default_iface(text, "tsurouter0", &ranges),
+            Some("eth0".to_string()));
+        // Excluded device name and down flag.
+        let text2 = "Iface Destination Gateway Flags RefCnt Use Metric Mask\n\
+            tsurouter0 00000000 0102A8C0 0003 0 0 0 00000000\n\
+            eth0 00000000 0102A8C0 0002 0 0 0 00000000\n";
+        assert_eq!(parse_physical_default_iface(text2, "tsurouter0", &ranges), None);
+        assert!(is_known_tun_iface("utun3", ""));
+        assert!(is_known_tun_iface("Meta", ""));
+        assert!(!is_known_tun_iface("enp3s0", "tsurouter0"));
+        assert!(!is_known_tun_iface("eth0", "tsurouter0"));
+    }
+    #[test]
+    fn anti_loop_context_profile_ranges() {
+        let mut st = AppState::default();
+        st.dns.fake_ip_range = "10.99.0.1/16".into();
+        let (tun, ranges) = anti_loop_context(&st);
+        assert_eq!(tun, st.settings.tun_device);
+        assert!(is_fake_ip_in(&"10.99.1.2".parse().unwrap(), &ranges));
+        assert!(is_fake_ip_in(&"198.19.0.1".parse().unwrap(), &ranges));
+        // Active profile: its tun.device + fake-ip-range win.
+        st.profiles.push(crate::model::ProfileFile {
+            id: "p1".into(), name: "x".into(),
+            content: "tun:\n  device: mytun9\ndns:\n  fake-ip-range: 28.0.0.1/8\nproxies: []\n".into(),
+            ..Default::default() });
+        st.active_profile_id = Some("p1".into());
+        let (tun, ranges) = anti_loop_context(&st);
+        assert_eq!(tun, "mytun9");
+        assert!(is_fake_ip_in(&"28.5.5.5".parse().unwrap(), &ranges));
+        assert!(!is_fake_ip_in(&"10.99.1.2".parse().unwrap(), &ranges));
+    }
+    #[test]
+    fn no_groups_synthesizes_proxy() {
+        let mut st = state_with_tsubasa();
+        st.groups.clear();
+        let yaml = render_concord_yaml(&st).unwrap();
+        assert!(yaml.contains("\"PROXY\""), "{yaml}");
+        assert!(yaml.contains("MATCH,PROXY"), "{yaml}");
+        assert!(yaml.contains("\"HK-Tsu\""), "{yaml}");
     }
     #[test]
     fn duplicate_names_rejected() {

@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod concord;
+pub mod core_update;
 pub mod cores;
 pub mod model;
 pub mod profile;
