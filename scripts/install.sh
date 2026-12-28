@@ -10,6 +10,10 @@ set -euo pipefail
 PREFIX=/usr/lib/tsurouter
 DATA_DIR=/var/lib/tsurouter
 FROM_SOURCE=0; SKIP_CORES=0; ALLOW_UNVERIFIED=0; GATEWAY=0; BINARY=""; FORCE_CORES=0
+# Set when a core download / service install fails but the rest of
+# the install can continue; the script still exits non-zero at the
+# end so callers (update.sh, automation) do not see false success.
+CORE_FAILED=0; SERVICE_FAILED=0
 ACCEPT_NONCOMMERCIAL="${ACCEPT_NONCOMMERCIAL:-0}"
 CONCORD_VERSION="${CONCORD_VERSION:-latest}"
 YAMABIKO_VERSION="${YAMABIKO_VERSION:-latest}"
@@ -29,7 +33,11 @@ EOF
 }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --binary) BINARY="$2"; shift 2;;
+    --binary)
+      if [ $# -lt 2 ] || [ -z "$2" ] || [ "${2#--}" != "$2" ]; then
+        echo "--binary 需要一个文件路径参数" >&2; usage; exit 2
+      fi
+      BINARY="$2"; shift 2;;
     --from-source) FROM_SOURCE=1; shift;;
     --skip-cores) SKIP_CORES=1; shift;;
     --force-cores) FORCE_CORES=1; shift;;
@@ -96,6 +104,23 @@ core_up_to_date() {
 }
 # --- end core version helpers ---
 
+# install_atomic SRC DEST [MODE]: copy to a mktemp file in DEST's directory
+# and rename over DEST. Overwriting a running binary in place fails with
+# "Text file busy"; rename does not, and readers never see a half-written
+# file. The random name also avoids fixed-path symlink races.
+install_atomic() {
+  local src="$1" dest="$2" mode="${3:-0755}" tmp
+  tmp="$(mktemp "$(dirname "$dest")/.$(basename "$dest").new.XXXXXX")" || return 1
+  if ! install -m "$mode" "$src" "$tmp"; then rm -f "$tmp"; return 1; fi
+  # Flush before rename: a power loss must not leave DEST pointing at
+  # a zero-length/partial binary. Clean the tmp up on any failure.
+  if ! sync "$tmp" 2>/dev/null; then
+    if ! sync; then rm -f "$tmp"; return 1; fi
+  fi
+  if ! mv -f "$tmp" "$dest"; then rm -f "$tmp"; return 1; fi
+  sync "$(dirname "$dest")" 2>/dev/null || true
+}
+
 [ "$(id -u)" -eq 0 ] || { echo "请以 root 运行（LXC 内: sudo -i）" >&2; exit 1; }
 . /etc/os-release 2>/dev/null || true
 case "${ID:-}" in
@@ -139,7 +164,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 
 if [ -n "$BINARY" ]; then
-  install -m 0755 "$BINARY" "$PREFIX/tsurouter"
+  [ -f "$BINARY" ] || { echo "--binary 文件不存在: $BINARY" >&2; exit 1; }
+  install_atomic "$BINARY" "$PREFIX/tsurouter"
 elif [ "$FROM_SOURCE" -eq 1 ]; then
   if ! command -v cargo >/dev/null; then
     echo "安装 Rust 工具链 (rustup, minimal)…"
@@ -147,24 +173,54 @@ elif [ "$FROM_SOURCE" -eq 1 ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
   (cd "$REPO_DIR" && cargo build --release)
-  install -m 0755 "$REPO_DIR/target/release/tsurouter" "$PREFIX/tsurouter"
+  install_atomic "$REPO_DIR/target/release/tsurouter" "$PREFIX/tsurouter"
 else
   # Default: prebuilt release binary, no Rust toolchain needed.
   ASSET="tsurouter-${ARCH}-unknown-linux-gnu"
   BASE="https://github.com/uizzoo/TsuRouter/releases/latest/download"
   echo "下载预编译二进制 $ASSET …"
-  # Download to a temp file and rename over the target: overwriting a
-  # running binary fails with "Text file busy", rename does not.
-  curl -fL --retry 3 -o "$PREFIX/tsurouter.new" "$BASE/$ASSET"
-  if curl -fsL -o /tmp/tsurouter-SHA256SUMS "$BASE/SHA256SUMS-${ARCH}-unknown-linux-gnu"; then
-    if grep -q " $ASSET\$" /tmp/tsurouter-SHA256SUMS; then
-      (cd "$PREFIX" && grep " $ASSET\$" /tmp/tsurouter-SHA256SUMS | sed "s| $ASSET\$| tsurouter.new|" | sha256sum -c -)
-    else
-      echo "警告: SHA256SUMS 中没有 $ASSET 条目，跳过校验"
-    fi
+  # Download to a mktemp file in $PREFIX and rename over the target:
+  # overwriting a running binary fails with "Text file busy", rename
+  # does not. HTTPS only, including redirects.
+  DL_TMP="$(mktemp "$PREFIX/.tsurouter.new.XXXXXX")"
+  SUMS_TMP="$(mktemp)"
+  # Clean partial downloads on interrupt/failure too, not just on the
+  # explicit error paths below.
+  trap 'rm -f "$DL_TMP" "$SUMS_TMP"' EXIT INT TERM
+  if ! curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$DL_TMP" "$BASE/$ASSET"; then
+    echo "下载 $ASSET 失败" >&2; exit 1
   fi
-  chmod 0755 "$PREFIX/tsurouter.new"
-  mv -f "$PREFIX/tsurouter.new" "$PREFIX/tsurouter"
+  # A missing/unfetchable SHA256SUMS must fail closed, not silently
+  # install an unverified binary. --allow-unverified is the explicit
+  # escape hatch (e.g. a mirror that does not carry the sums file).
+  # Parse the sums entry tolerantly: "hash  name", "hash *name"
+  # (binary mode) and CRLF line endings all occur in the wild.
+  EXPECTED=""
+  if curl -fsL --proto '=https' --tlsv1.2 -o "$SUMS_TMP" \
+       "$BASE/SHA256SUMS-${ARCH}-unknown-linux-gnu"; then
+    EXPECTED="$(awk -v a="$ASSET" '
+      { name = $2; sub(/^\*/, "", name); sub(/\r$/, "", name)
+        if (name == a) { print tolower($1); exit } }' "$SUMS_TMP")"
+  fi
+  if [ -n "$EXPECTED" ]; then
+    ACTUAL="$(sha256sum "$DL_TMP" | awk '{print tolower($1)}')"
+    if [ "$ACTUAL" != "$EXPECTED" ]; then
+      echo "SHA256 校验失败: $ASSET（期望 $EXPECTED，实际 $ACTUAL），已中止安装" >&2
+      exit 1
+    fi
+    echo "SHA256 校验通过: $ASSET"
+  elif [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+    echo "警告: SHA256SUMS 下载失败或无 $ASSET 条目，按 --allow-unverified 继续"
+  else
+    echo "SHA256SUMS 下载失败或无 $ASSET 条目，已中止安装（确认风险后加 --allow-unverified，或用 --binary 安装本地文件）" >&2
+    exit 1
+  fi
+  rm -f "$SUMS_TMP"
+  chmod 0755 "$DL_TMP"
+  sync "$DL_TMP" 2>/dev/null || sync
+  mv -f "$DL_TMP" "$PREFIX/tsurouter"
+  sync "$PREFIX" 2>/dev/null || true
+  trap - EXIT INT TERM
 fi
 
 # SSH menu / CLI entry point: `tsurouter menu`, shortcut: bare `tr`
@@ -189,25 +245,51 @@ TREOF
 chmod 0755 /usr/local/bin/tr
 
 # Download a GitHub release asset matching a python regex, verify SHA256SUMS.
+# Exit codes: 0 ok; 3 SHA256 mismatch (caller must abort — possible
+# tampering); 4 no usable SHA256SUMS entry and --allow-unverified not
+# given; 1 any other download/API failure. A SHA256SUMS *download*
+# failure follows the same --allow-unverified semantics as a missing
+# entry, for both cores and the tsurouter binary itself.
 fetch_core() {
   local repo="$1" version="$2" pattern="$3" dest="$4"
   python3 - "$repo" "$version" "$pattern" "$dest" "$ALLOW_UNVERIFIED" <<'PYEOF'
-import json, re, sys, urllib.request, hashlib, os
+import json, re, sys, urllib.request, urllib.error, hashlib, os
 repo, version, pattern, dest, allow_unverified = sys.argv[1:6]
 api = (f"https://api.github.com/repos/{repo}/releases/latest" if version == "latest"
        else f"https://api.github.com/repos/{repo}/releases/tags/{version}")
 req = urllib.request.Request(api, headers={"User-Agent": "TsuRouter-installer",
                                            "Accept": "application/vnd.github+json"})
-rel = json.load(urllib.request.urlopen(req, timeout=30))
+try:
+    rel = json.load(urllib.request.urlopen(req, timeout=30))
+except Exception as e:
+    print(f"查询 {repo} release 失败: {e}", file=sys.stderr); sys.exit(1)
 assets = rel.get("assets", [])
-sums = next((a for a in assets if a["name"] == "SHA256SUMS"), None)
+tag = str(rel.get("tag_name", "")).lstrip("v")
+sums = next((a for a in assets if a["name"] == f"SHA256SUMS-{tag}"), None) \
+    or next((a for a in assets if a["name"] == "SHA256SUMS"), None) \
+    or next((a for a in assets if a["name"].startswith("SHA256SUMS-")
+             and not a["name"].endswith(".sig")), None)
 checksums = {}
 if sums:
-    text = urllib.request.urlopen(sums["browser_download_url"], timeout=30).read().decode()
+    if not sums["browser_download_url"].startswith("https://"):
+        print("SHA256SUMS 下载地址不是 HTTPS，拒绝", file=sys.stderr); sys.exit(4)
+    try:
+        text = urllib.request.urlopen(
+            sums["browser_download_url"], timeout=30).read().decode()
+    except Exception as e:
+        # Same semantics as a missing entry: --allow-unverified is the
+        # explicit escape hatch, otherwise fail closed.
+        if allow_unverified == "1":
+            print(f"警告: SHA256SUMS 下载失败 ({e})，按 --allow-unverified 继续")
+            text = ""
+        else:
+            print(f"SHA256SUMS 下载失败: {e}；确认风险后加 --allow-unverified",
+                  file=sys.stderr); sys.exit(4)
     for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 2:
-            checksums[parts[-1].lstrip("*")] = parts[0]
+            # Tolerate "hash *name" (binary mode) and CRLF endings.
+            checksums[parts[-1].lstrip("*").rstrip("\r")] = parts[0].lower()
 rx = re.compile(pattern)
 candidates = [a for a in assets if rx.search(a["name"])]
 if not candidates:
@@ -215,17 +297,23 @@ if not candidates:
           + ", ".join(a["name"] for a in assets), file=sys.stderr); sys.exit(1)
 asset = sorted(candidates, key=lambda a: len(a["name"]))[0]
 print(f"下载 {repo} {rel.get('tag_name')}: {asset['name']}")
-data = urllib.request.urlopen(asset["browser_download_url"], timeout=300).read()
+if not asset["browser_download_url"].startswith("https://"):
+    print("资产下载地址不是 HTTPS，拒绝", file=sys.stderr); sys.exit(1)
+try:
+    data = urllib.request.urlopen(asset["browser_download_url"], timeout=300).read()
+except Exception as e:
+    print(f"下载 {asset['name']} 失败: {e}", file=sys.stderr); sys.exit(1)
 digest = hashlib.sha256(data).hexdigest()
 expected = checksums.get(asset["name"])
 if expected:
     if digest != expected:
-        print(f"SHA256 校验失败: {asset['name']}", file=sys.stderr); sys.exit(1)
+        print(f"SHA256 校验失败: {asset['name']}（期望 {expected}，实际 {digest}）",
+              file=sys.stderr); sys.exit(3)
     print("SHA256 校验通过")
 elif allow_unverified == "1":
     print("警告: 无 SHA256SUMS 条目，按 --allow-unverified 继续")
 else:
-    print("该资产没有 SHA256SUMS 条目；确认风险后加 --allow-unverified", file=sys.stderr); sys.exit(1)
+    print("该资产没有 SHA256SUMS 条目；确认风险后加 --allow-unverified", file=sys.stderr); sys.exit(4)
 with open(dest, "wb") as f: f.write(data)
 print(dest)
 PYEOF
@@ -236,10 +324,28 @@ if [ "$SKIP_CORES" -eq 0 ]; then
   # (pinned env version, or latest release tag) — updates then only
   # replace the tsurouter binary itself.
   CONCORD_CURRENT=0; YAMABIKO_CURRENT=0
-  core_up_to_date "Concord" "concord-net/concord" "$CONCORD_VERSION" \
-    "$PREFIX/bin/concord" --version && CONCORD_CURRENT=1
-  core_up_to_date "yamabiko" "AFK-in-RL/yamabiko" "$YAMABIKO_VERSION" \
-    "$PREFIX/bin/yamabiko" -version && YAMABIKO_CURRENT=1
+  # Panel core updates land in $DATA_DIR/bin/<core>-<version> and the
+  # settings point there; check that effective binary too, or every
+  # update.sh would re-download a core the panel already updated.
+  state_bin() {
+    python3 - "$DATA_DIR/state.json" "$1" 2>/dev/null <<'PYEOF'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["settings"].get(sys.argv[2], ""))
+except Exception:
+    print("")
+PYEOF
+  }
+  CONCORD_BIN="$(state_bin concordBin)"; [ -n "$CONCORD_BIN" ] || CONCORD_BIN="$PREFIX/bin/concord"
+  YAMABIKO_BIN="$(state_bin yamabikoBin)"; [ -n "$YAMABIKO_BIN" ] || YAMABIKO_BIN="$PREFIX/bin/yamabiko"
+  { core_up_to_date "Concord" "concord-net/concord" "$CONCORD_VERSION" \
+      "$CONCORD_BIN" --version \
+    || core_up_to_date "Concord" "concord-net/concord" "$CONCORD_VERSION" \
+      "$PREFIX/bin/concord" --version; } && CONCORD_CURRENT=1
+  { core_up_to_date "yamabiko" "AFK-in-RL/yamabiko" "$YAMABIKO_VERSION" \
+      "$YAMABIKO_BIN" -version \
+    || core_up_to_date "yamabiko" "AFK-in-RL/yamabiko" "$YAMABIKO_VERSION" \
+      "$PREFIX/bin/yamabiko" -version; } && YAMABIKO_CURRENT=1
   if [ "$YAMABIKO_CURRENT" -eq 0 ] && [ "$ACCEPT_NONCOMMERCIAL" != "1" ]; then
     echo "yamabiko/tsubasa 为 PolyForm Noncommercial 1.0.0：仅限非商业使用，商业使用需作者单独授权。"
     if [ -t 0 ]; then
@@ -252,38 +358,97 @@ if [ "$SKIP_CORES" -eq 0 ]; then
   TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
   if [ "$CONCORD_CURRENT" -eq 0 ]; then
     echo "== 下载 Concord =="
-    if fetch_core "concord-net/concord" "$CONCORD_VERSION" \
-        "concord-.*-${ARCH}-unknown-linux-gnu$" "$TMP/concord"; then
-      install -m 0755 "$TMP/concord" "$PREFIX/bin/concord"
+    rc=0
+    fetch_core "concord-net/concord" "$CONCORD_VERSION" \
+        "concord-.*-${ARCH}-unknown-linux-gnu$" "$TMP/concord" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      install_atomic "$TMP/concord" "$PREFIX/bin/concord" || CORE_FAILED=1
+    elif [ "$rc" -eq 3 ]; then
+      echo "Concord SHA256 校验失败，已中止安装（不要使用该文件；检查网络/镜像后重试）" >&2
+      exit 1
+    elif [ "$rc" -eq 4 ]; then
+      echo "Concord 无可用 SHA256SUMS 校验，已中止安装（确认风险后加 --allow-unverified）" >&2
+      exit 1
     else
       echo "Concord 下载失败，可稍后手动放置到 $PREFIX/bin/concord" >&2
+      CORE_FAILED=1
     fi
   fi
   if [ "$YAMABIKO_CURRENT" -eq 0 ] && [ "${SKIP_YAMABIKO:-0}" != "1" ]; then
     echo "== 下载 yamabiko =="
-    if fetch_core "AFK-in-RL/yamabiko" "$YAMABIKO_VERSION" \
-        "(linux|Linux).*(${ARCH}|amd64|arm64).*\.(tar\.gz|tgz|zip)$" "$TMP/yamabiko.archive"; then
+    GOARCH=amd64; [ "$ARCH" = "aarch64" ] && GOARCH=arm64
+    rc=0
+    fetch_core "AFK-in-RL/yamabiko" "$YAMABIKO_VERSION" \
+        "^yamabiko-[0-9].*-linux-${GOARCH}\.(tar\.gz|tgz|zip)$" "$TMP/yamabiko.archive" || rc=$?
+    if [ "$rc" -eq 0 ]; then
       mkdir -p "$TMP/yama"
-      tar -xzf "$TMP/yamabiko.archive" -C "$TMP/yama" 2>/dev/null \
-        || unzip -q -o "$TMP/yamabiko.archive" -d "$TMP/yama"
-      BIN="$(find "$TMP/yama" -type f -name yamabiko | head -n1)"
-      [ -n "$BIN" ] && install -m 0755 "$BIN" "$PREFIX/bin/yamabiko" \
-        || echo "压缩包中找不到 yamabiko 二进制" >&2
+      if tar -xzf "$TMP/yamabiko.archive" -C "$TMP/yama" 2>/dev/null \
+          || unzip -q -o "$TMP/yamabiko.archive" -d "$TMP/yama"; then
+        BIN="$(find "$TMP/yama" -type f -name yamabiko | head -n1)"
+        if [ -n "$BIN" ]; then
+          install_atomic "$BIN" "$PREFIX/bin/yamabiko" || CORE_FAILED=1
+        else
+          echo "yamabiko 压缩包中找不到 yamabiko 二进制" >&2
+          CORE_FAILED=1
+        fi
+      else
+        echo "yamabiko 压缩包解压失败" >&2
+        CORE_FAILED=1
+      fi
+    elif [ "$rc" -eq 3 ]; then
+      echo "yamabiko SHA256 校验失败，已中止安装（不要使用该文件；检查网络/镜像后重试）" >&2
+      exit 1
+    elif [ "$rc" -eq 4 ]; then
+      echo "yamabiko 无可用 SHA256SUMS 校验，已中止安装（确认风险后加 --allow-unverified）" >&2
+      exit 1
     else
       echo "yamabiko 下载失败，可稍后手动放置到 $PREFIX/bin/yamabiko" >&2
+      CORE_FAILED=1
     fi
   fi
-  "$PREFIX/bin/concord" --version 2>/dev/null || true
-  "$PREFIX/bin/yamabiko" -version 2>/dev/null || true
-  echo "注意: tsubasa 协议代必须与服务端一致（如 310 与 301/300 不互通）。"
+  "$CONCORD_BIN" --version 2>/dev/null || "$PREFIX/bin/concord" --version 2>/dev/null || true
+  "$YAMABIKO_BIN" -version 2>/dev/null || "$PREFIX/bin/yamabiko" -version 2>/dev/null || true
+  echo "注意: yamabiko 310/312/313 同代互通；新功能需 tsubasa 服务端也升级。"
 fi
 
 echo "== systemd 服务 =="
-if [ -f "$REPO_DIR/deploy/systemd/tsurouter.service" ]; then
-  install -m 0644 "$REPO_DIR/deploy/systemd/tsurouter.service" /etc/systemd/system/tsurouter.service
+UNIT_SRC="$REPO_DIR/deploy/systemd/tsurouter.service"
+UNIT_DST=/etc/systemd/system/tsurouter.service
+if ! command -v systemctl >/dev/null; then
+  echo "错误: 无 systemctl，systemd 服务未安装（不会开机自启；可手动运行 $PREFIX/tsurouter serve）" >&2
+  SERVICE_FAILED=1
+elif [ -f "$UNIT_SRC" ]; then
+  # Preserve a locally customized unit instead of silently clobbering it.
+  if [ -f "$UNIT_DST" ] && ! cmp -s "$UNIT_SRC" "$UNIT_DST"; then
+    UNIT_BAK="$UNIT_DST.bak-$(date +%Y%m%d%H%M%S)"
+    cp -a "$UNIT_DST" "$UNIT_BAK"
+    echo "现有 unit 与仓库版不同，已备份到 $UNIT_BAK 后更新（自定义改动请对照合并）"
+  fi
+  install_atomic "$UNIT_SRC" "$UNIT_DST" 0644
   systemctl daemon-reload
-  systemctl enable --now tsurouter
-  systemctl --no-pager --full status tsurouter | head -n 12 || true
+  systemctl enable tsurouter
+  if [ "${TSUROUTER_INSTALL_NO_START:-0}" = "1" ]; then
+    # update.sh restarts once itself; starting here too would bounce
+    # the service twice.
+    echo "已更新 unit，服务由 update.sh 重启"
+  elif systemctl is-active --quiet tsurouter; then
+    # enable --now would leave the old binary running on a re-install.
+    systemctl restart tsurouter
+    systemctl --no-pager --full status tsurouter | head -n 12 || true
+  else
+    systemctl start tsurouter
+    systemctl --no-pager --full status tsurouter | head -n 12 || true
+  fi
+elif [ -f "$UNIT_DST" ]; then
+  echo "警告: 仓库里找不到 $UNIT_SRC，保留现有 $UNIT_DST 不动" >&2
+  systemctl daemon-reload
+  systemctl enable tsurouter
+  if [ "${TSUROUTER_INSTALL_NO_START:-0}" != "1" ]; then
+    systemctl restart tsurouter || systemctl start tsurouter
+  fi
+else
+  echo "错误: 找不到 $UNIT_SRC 且系统无现有 unit，服务未安装（请从完整仓库目录运行 install.sh）" >&2
+  exit 1
 fi
 
 if [ "$GATEWAY" -eq 1 ]; then
@@ -305,3 +470,8 @@ echo "完成。面板(开启时): http://${IP:-<LXC-IP>}:9091  （首次打开�
 echo "zashboard 后端: 用你 YAML 里 external-controller 的端口连 http://${IP:-<LXC-IP>}:<端口> （secret 在 SSH 菜单里看: 输入 tr 选 5）"
 echo "SSH 交互菜单: 输入 tr （导入 tsubasa 节点/YAML、查看状态、开关面板）"
 echo "把局域网设备的网关与 DNS 指向本机 IP，即可作为旁路由使用。"
+if [ "$CORE_FAILED" -ne 0 ] || [ "$SERVICE_FAILED" -ne 0 ]; then
+  [ "$CORE_FAILED" -ne 0 ] && echo "注意: 有内核下载/安装失败（见上），相关节点暂不可用" >&2
+  [ "$SERVICE_FAILED" -ne 0 ] && echo "注意: systemd 服务未安装（见上）" >&2
+  exit 1
+fi
