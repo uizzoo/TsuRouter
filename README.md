@@ -130,5 +130,6 @@ cargo test
    显示 yamabiko 版本，升级核心前先确认服务端版本。
 3. 非特权 LXC 能否创建 TUN、改路由取决于 PVE 宿主机配置与内核；
    `tsurouter diagnostics` 与安装脚本会检测 `/dev/net/tun`。
-4. 核心自动更新目前是「重新运行 update.sh 并校验 SHA256」；面板内一键
-   更新、GeoData 可视化、每节点流量统计为后续工作，见 docs/roadmap.md。
+4. 内核更新：面板「系统 → 内核」可检查 Concord / yamabiko 官方最新版并
+   一键更新（SHA256 校验、失败回滚）；也可重新运行 update.sh。GeoData
+   可视化、每节点流量统计为后续工作，见 docs/roadmap.md。
