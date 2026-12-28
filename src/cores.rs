@@ -222,6 +222,13 @@ impl AdaptivePaths {
         self.configured = cfg.busy_paths;
         if cfg.busy_paths <= cfg.idle_paths {
             self.current = cfg.busy_paths; self.low_since = None; self.high_since = None;
+            // Reason must follow the (possibly just-edited) config:
+            // leaving the previous tick's text here showed a stale
+            // downgrade/upgrade countdown that will never fire.
+            self.reason = format!(
+                "采样 {} KiB/s · {} 连接，忙档 {} ≤ 空闲档 {}，保持 {} 条",
+                rate_bps / 1024, connections, cfg.busy_paths,
+                cfg.idle_paths, self.current);
             return None;
         }
         if !enabled {
@@ -255,16 +262,40 @@ impl AdaptivePaths {
             }
         } else if desired < self.current {
             // Step down slow: target below current sustained for
-            // idle_secs + cooldown; fresh-conn guard defers <=60s.
+            // idle_secs + cooldown. Fresh-conn guard defers at most
+            // one watchdog tick (10s): background churn keeps a
+            // <20s-old connection present at almost every tick, so a
+            // longer defer silently pushed downgrade 60s past the
+            // displayed idle deadline (user screenshot: still 4
+            // paths at 150/120s). One tick is enough for a real
+            // burst's bytes to show up in the rate sample.
             self.high_since = None;
             let since = *self.low_since.get_or_insert(now);
             let elapsed = now.duration_since(since).as_secs();
-            self.reason = format!("{sample}，已低档 {}/{} 秒后降档", elapsed, cfg.idle_secs);
             let defer_expired = self.defer_since
-                .map(|t| now.duration_since(t).as_secs() >= 60).unwrap_or(false);
+                .map(|t| now.duration_since(t).as_secs() >= 10).unwrap_or(false);
             if cooled && elapsed >= cfg.idle_secs && protected && !defer_expired {
                 self.defer_since.get_or_insert(now);
             }
+            // Remaining wait is whichever gate opens last: the idle
+            // timer or the switch cooldown. Showing only the idle
+            // countdown promised a downgrade the cooldown then
+            // silently postponed past the displayed deadline.
+            let idle_left = cfg.idle_secs.saturating_sub(elapsed);
+            let cooldown_left = self.last_switch
+                .map(|t| cfg.cooldown_secs
+                    .saturating_sub(now.duration_since(t).as_secs()))
+                .unwrap_or(0);
+            let remaining = idle_left.max(cooldown_left);
+            self.reason = if remaining > idle_left {
+                format!("{sample}，已低档 {}/{} 秒，冷却还剩 {} 秒后降档",
+                    elapsed, cfg.idle_secs, remaining)
+            } else if elapsed >= cfg.idle_secs && protected && !defer_expired {
+                format!("{sample}，已低档 {}/{} 秒，新连接保护延后一轮降档",
+                    elapsed, cfg.idle_secs)
+            } else {
+                format!("{sample}，已低档 {}/{} 秒后降档", elapsed, cfg.idle_secs)
+            };
             if cooled && elapsed >= cfg.idle_secs && (!protected || defer_expired) {
                 self.current = desired; self.low_since = None; self.defer_since = None;
                 self.last_switch = Some(now);
@@ -296,7 +327,8 @@ pub fn sleep_due(low_since: Option<Instant>, now: Instant, sleep_secs: u64,
     rate_bps < ADAPTIVE_LOW_BPS
         && low_since.map(|t| {
             let elapsed = now.duration_since(t).as_secs();
-            elapsed >= sleep_secs && (!protected || elapsed >= sleep_secs + 60)
+            // Fresh-conn guard: one tick only, same as downgrade.
+            elapsed >= sleep_secs && (!protected || elapsed >= sleep_secs + 10)
         }).unwrap_or(false)
 }
 
@@ -664,19 +696,75 @@ fn finish_wake(mut client: TcpStream, node_id: &str, internal_port: u16,
     if rep[1] != 0 { return Ok(()); } // upstream refused: no splice
     splice(client, up, last, bytes, stop)
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CopyEnd { Eof, Error, Stopped }
+
+/// Splice bounds. Half-close drain is an *idle* timeout refreshed by
+/// every successful write-out, so a long response after the client
+/// half-closes is not truncated at a fixed 15s; a silent peer still
+/// frees the slot after the idle window, and a trickling peer is
+/// bounded by the total drain cap. The write path itself is bounded
+/// both ways: no progress for `write_idle`, or one buffer taking
+/// longer than `write_total` however slowly it trickles, ends the
+/// relay instead of pinning the thread/active_conns slot forever.
+#[derive(Clone, Copy)]
+struct SpliceTimeouts {
+    drain_idle: Duration,
+    drain_total: Duration,
+    write_idle: Duration,
+    write_total: Duration,
+}
+impl Default for SpliceTimeouts {
+    fn default() -> Self {
+        Self { drain_idle: Duration::from_secs(15),
+               drain_total: Duration::from_secs(600),
+               write_idle: Duration::from_secs(30),
+               write_total: Duration::from_secs(120) }
+    }
+}
+#[derive(Default)]
+struct DrainState {
+    idle_deadline: Option<Instant>,
+    total_deadline: Option<Instant>,
+}
+impl DrainState {
+    /// First EOF arms the drain; a second EOF must not extend the
+    /// total cap.
+    fn begin(&mut self, now: Instant, t: &SpliceTimeouts) {
+        if self.total_deadline.is_none() {
+            self.total_deadline = Some(now + t.drain_total);
+            self.idle_deadline = Some(now + t.drain_idle);
+        }
+    }
+    /// Write-out progress refreshes the idle deadline, never past
+    /// the total cap.
+    fn touch(&mut self, now: Instant, t: &SpliceTimeouts) {
+        if let Some(total) = self.total_deadline {
+            self.idle_deadline = Some((now + t.drain_idle).min(total));
+        }
+    }
+    fn expired(&self, now: Instant) -> bool {
+        self.idle_deadline.map(|d| now >= d).unwrap_or(false)
+    }
+}
+
 fn splice(client: TcpStream, up: TcpStream, last: &Arc<Mutex<Instant>>,
           bytes: &Arc<AtomicU64>, stop: &Arc<AtomicBool>) -> Result<(), String> {
-    // 1s read timeout loop: listener shutdown (node disabled/stop)
+    splice_timeouts(client, up, last, bytes, stop, SpliceTimeouts::default())
+}
+fn splice_timeouts(client: TcpStream, up: TcpStream, last: &Arc<Mutex<Instant>>,
+          bytes: &Arc<AtomicU64>, stop: &Arc<AtomicBool>,
+          timeouts: SpliceTimeouts) -> Result<(), String> {
+    // Read-timeout loop: listener shutdown (node disabled/stop)
     // terminates established relays instead of leaking threads/fds
-    // and pinning the node awake forever.
-    client.set_read_timeout(Some(Duration::from_secs(1))).ok();
-    up.set_read_timeout(Some(Duration::from_secs(1))).ok();
-    // Write timeout: a peer that stops reading must not pin the relay
-    // thread (and its active_conns slot) in write_all forever; the
-    // 1s read loop only bounds the reading side. Per-send timeout, so
-    // a slow-but-progressing peer is unaffected.
-    client.set_write_timeout(Some(Duration::from_secs(30))).ok();
-    up.set_write_timeout(Some(Duration::from_secs(30))).ok();
+    // and pinning the node awake forever. The poll slice also bounds
+    // how late a drain-idle expiry is noticed.
+    let poll = timeouts.drain_idle.clamp(Duration::from_millis(50),
+                                         Duration::from_secs(1));
+    client.set_read_timeout(Some(poll)).ok();
+    up.set_read_timeout(Some(poll)).ok();
+    client.set_write_timeout(Some(timeouts.write_idle)).ok();
+    up.set_write_timeout(Some(timeouts.write_idle)).ok();
     let clones = (client.try_clone(), up.try_clone(),
                   client.try_clone(), up.try_clone());
     let (mut c1, mut u1, c_down, u_down) = match clones {
@@ -687,20 +775,31 @@ fn splice(client: TcpStream, up: TcpStream, last: &Arc<Mutex<Instant>>,
             return Err("splice 克隆套接字失败".into());
         }
     };
-    // Either direction exiting shuts down BOTH sockets: otherwise the
-    // surviving direction can pin the relay (thread + active_conns
-    // slot + node awake) forever on a peer that never sends/closes,
-    // e.g. client gone but upstream silent, or a write blocked on a
-    // peer that stopped reading.
+    // Half-close: a clean EOF in one direction only shuts down the
+    // destination's write side; the other direction keeps draining
+    // (client shutdown(Write) then awaiting the response is legal and
+    // must not be truncated). Errors and external stop shut down
+    // both sockets immediately.
     let done = Arc::new(AtomicBool::new(false));
-    let (last2, bytes2, stop2, done2) =
-        (last.clone(), bytes.clone(), stop.clone(), done.clone());
+    let drain: Arc<Mutex<DrainState>> = Arc::new(Mutex::new(DrainState::default()));
+    let (last2, bytes2, stop2, done2, drain2) =
+        (last.clone(), bytes.clone(), stop.clone(), done.clone(),
+         drain.clone());
     let (c_down2, u_down2) = (c_down.try_clone().ok(), u_down.try_clone().ok());
     let t = std::thread::Builder::new().spawn(move || {
-        copy_touch(&mut c1, &mut u1, &last2, &bytes2, &stop2, &done2);
-        done2.store(true, Ordering::Relaxed);
-        if let Some(s) = &c_down2 { let _ = s.shutdown(std::net::Shutdown::Both); }
-        if let Some(s) = &u_down2 { let _ = s.shutdown(std::net::Shutdown::Both); }
+        let end = copy_touch(&mut c1, &mut u1, &last2, &bytes2, &stop2,
+                             &done2, &drain2, &timeouts);
+        match end {
+            CopyEnd::Eof => {
+                lock(&drain2).begin(Instant::now(), &timeouts);
+                if let Some(s) = &u_down2 { let _ = s.shutdown(std::net::Shutdown::Write); }
+            }
+            CopyEnd::Error | CopyEnd::Stopped => {
+                done2.store(true, Ordering::Relaxed);
+                if let Some(s) = &c_down2 { let _ = s.shutdown(std::net::Shutdown::Both); }
+                if let Some(s) = &u_down2 { let _ = s.shutdown(std::net::Shutdown::Both); }
+            }
+        }
     });
     let t = match t {
         Ok(t) => t,
@@ -711,31 +810,95 @@ fn splice(client: TcpStream, up: TcpStream, last: &Arc<Mutex<Instant>>,
         }
     };
     let (mut c2, mut u2) = (client, up);
-    copy_touch(&mut u2, &mut c2, last, bytes, stop, &done);
-    done.store(true, Ordering::Relaxed);
+    let end = copy_touch(&mut u2, &mut c2, last, bytes, stop, &done,
+                         &drain, &timeouts);
+    match end {
+        CopyEnd::Eof => {
+            lock(&drain).begin(Instant::now(), &timeouts);
+            let _ = c_down.shutdown(std::net::Shutdown::Write);
+        }
+        CopyEnd::Error | CopyEnd::Stopped => {
+            done.store(true, Ordering::Relaxed);
+            let _ = c_down.shutdown(std::net::Shutdown::Both);
+            let _ = u_down.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    let _ = t.join();
     let _ = c_down.shutdown(std::net::Shutdown::Both);
     let _ = u_down.shutdown(std::net::Shutdown::Both);
-    let _ = t.join();
     Ok(())
 }
+/// write_all with anti-trickle bounds. The socket write timeout is
+/// sliced so stop/done/drain expiry are noticed while blocked, and
+/// progress is judged two ways: a stall longer than `write_idle`,
+/// or the whole buffer taking longer than `write_total` even with
+/// a byte trickling through now and then, both end the relay.
+/// Every successful write-out refreshes the drain idle deadline.
+#[allow(clippy::too_many_arguments)]
+fn write_all_bounded(to: &mut TcpStream, buf: &[u8],
+                     last: &Arc<Mutex<Instant>>,
+                     stop: &Arc<AtomicBool>, done: &Arc<AtomicBool>,
+                     drain: &Arc<Mutex<DrainState>>,
+                     timeouts: &SpliceTimeouts) -> Result<(), CopyEnd> {
+    let started = Instant::now();
+    let mut last_progress = started;
+    let mut written = 0;
+    while written < buf.len() {
+        if stop.load(Ordering::Relaxed) { return Err(CopyEnd::Stopped); }
+        if done.load(Ordering::Relaxed) { return Err(CopyEnd::Error); }
+        let now = Instant::now();
+        if lock(drain).expired(now) { return Err(CopyEnd::Stopped); }
+        if now.duration_since(last_progress) >= timeouts.write_idle
+            || now.duration_since(started) >= timeouts.write_total {
+            return Err(CopyEnd::Error);
+        }
+        // Slice the blocking write so the checks above stay live;
+        // a progressing peer returns from write() immediately.
+        to.set_write_timeout(Some(Duration::from_millis(100))).ok();
+        match to.write(&buf[written..]) {
+            Ok(0) => return Err(CopyEnd::Error),
+            Ok(n) => {
+                written += n;
+                let now = Instant::now();
+                last_progress = now;
+                *lock(last) = now;
+                lock(drain).touch(now, timeouts);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut
+                || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(CopyEnd::Error),
+        }
+    }
+    Ok(())
+}
+#[allow(clippy::too_many_arguments)]
 fn copy_touch(from: &mut TcpStream, to: &mut TcpStream, last: &Arc<Mutex<Instant>>,
               bytes: &Arc<AtomicU64>, stop: &Arc<AtomicBool>,
-              done: &Arc<AtomicBool>) {
+              done: &Arc<AtomicBool>,
+              drain: &Arc<Mutex<DrainState>>,
+              timeouts: &SpliceTimeouts) -> CopyEnd {
     use std::io::Read as _;
     let mut buf = vec![0u8; 32768];
-    while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
+    loop {
+        if stop.load(Ordering::Relaxed) { return CopyEnd::Stopped; }
+        if done.load(Ordering::Relaxed) { return CopyEnd::Error; }
+        if lock(drain).expired(Instant::now()) { return CopyEnd::Stopped; }
         match from.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return CopyEnd::Eof,
             Ok(n) => {
                 *lock(last) = Instant::now();
                 // Both directions: download-heavy traffic must count
                 // as activity (rate thresholds are total KiB/s).
                 bytes.fetch_add(n as u64, Ordering::Relaxed);
-                if to.write_all(&buf[..n]).is_err() { break; }
+                if let Err(end) = write_all_bounded(
+                    to, &buf[..n], last, stop, done, drain, timeouts) {
+                    return end;
+                }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
                 || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(_) => break,
+            Err(_) => return CopyEnd::Error,
         }
     }
 }
@@ -939,7 +1102,14 @@ pub struct CoreManager {
     idle_since: HashMap<String, Instant>,
     /// Last render error logged per node (adaptive retry dedup).
     render_err_logged: HashMap<String, String>,
+    /// Explicit-stop / desired-running: true only before first start
+    /// or after user stop. A failed start leaves this false so the
+    /// watchdog retries with backoff instead of treating the failure
+    /// as a manual stop forever.
     stopped: bool,
+    last_start_error: Option<String>,
+    start_failures: u32,
+    next_start_retry: Option<Instant>,
     /// Shared status-probe cache, refreshed by a background thread so
     /// status_json never does network/subprocess work under the cores
     /// lock (WS metrics calls it every second per panel; a wedged
@@ -1051,11 +1221,8 @@ fn spawn_probe_refresh(cache: Arc<Mutex<ProbeCache>>,
                         // answers /status read-only. 312-: TCP fallback.
                         // Every probe is capped by the round deadline.
                         let control = budget()
-                            .and_then(|b| unix_get_json(&t.sock, "/status", b).ok())
-                            .or_else(|| budget().and_then(|b|
-                                http_get_json_timeout(
-                                    &format!("127.0.0.1:{}", t.control_port),
-                                    "/status", None, b).ok()))
+                            .and_then(|b| probe_yamabiko_status(
+                                &t.sock, t.control_port, b).ok())
                             .unwrap_or(Value::Null);
                         // 313 metrics live in /status stats; older
                         // listen on the metrics port.
@@ -1134,9 +1301,31 @@ impl CoreManager {
             config_hashes: HashMap::new(), spawned_hashes: HashMap::new(),
             sleeping: HashSet::new(), idle_since: HashMap::new(),
             render_err_logged: HashMap::new(), stopped: true,
+            last_start_error: None, start_failures: 0, next_start_retry: None,
             probe_cache: Arc::new(Mutex::new(ProbeCache::default())) }
     }
     pub fn is_stopped(&self) -> bool { self.stopped }
+    pub fn start_retry_due(&self) -> bool {
+        !self.stopped && self.next_start_retry
+            .map(|t| Instant::now() >= t).unwrap_or(true)
+    }
+    fn note_start_result(&mut self, r: &Result<Value, String>) {
+        match r {
+            Ok(_) => {
+                self.last_start_error = None;
+                self.start_failures = 0;
+                self.next_start_retry = None;
+            }
+            Err(e) => {
+                self.last_start_error = Some(e.clone());
+                self.start_failures = self.start_failures.saturating_add(1);
+                let backoff = [5u64, 10, 20, 40, 60]
+                    [(self.start_failures as usize - 1).min(4)];
+                self.next_start_retry =
+                    Some(Instant::now() + Duration::from_secs(backoff));
+            }
+        }
+    }
     pub fn clear_version_cache(&mut self) {
         // Drop cached versions and refresh in the background right
         // away (post core-update), so the next status poll already
@@ -1176,13 +1365,19 @@ impl CoreManager {
         -> Result<(), String>
     {
         if self.stopped { return Ok(()); }
-        // Realign first: zip() below pairs processes with endpoints
+        // Render before touching any process: restarting first and
+        // rendering later (or never, when the node set is unchanged)
+        // half-commits -- processes come back on the stale on-disk
+        // toml while spawned_hash is stamped with a config_hash that
+        // may not match what they actually loaded, and a render
+        // failure after the kill leaves nodes down for nothing.
+        self.render_yamabiko_configs(state)?;
+        // Realign next: zip() below pairs processes with endpoints
         // positionally, so a node set changed outside the panel would
         // restart the wrong process with another node's config.
         let eps0 = tsubasa_endpoints(state);
         if self.yamabiko_ids
             != eps0.iter().map(|e| e.node_id.clone()).collect::<Vec<_>>() {
-            self.render_yamabiko_configs(state)?;
             self.sync_yamabiko(state)?;
         }
         let mut errors = Vec::new();
@@ -1292,6 +1487,13 @@ impl CoreManager {
             let _ = std::fs::set_permissions(&ydir,
                 std::fs::Permissions::from_mode(0o700));
         }
+        // Two-phase: write every toml first, commit rendered_paths /
+        // config_hashes only when the whole batch succeeded. Updating
+        // metadata per node meant a later node's write failure left
+        // earlier nodes marked rendered at the new paths while their
+        // processes still ran the old config, and adaptive drift
+        // detection then never retried.
+        let mut pending: Vec<(String, u8, u64)> = Vec::new();
         for ep in &eps {
             let Some(node) = state.tsubasa_nodes.iter().find(|n| n.id == ep.node_id)
                 else { continue };
@@ -1306,14 +1508,17 @@ impl CoreManager {
             // Atomic 0600 replace: toml contains the node password,
             // and a pre-existing looser-mode file must not keep it.
             write_secret_atomic(&path, &toml)?;
-            self.rendered_paths.insert(ep.node_id.clone(),
-                node.advanced.paths.unwrap_or(4));
             let hash = {
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
                 let mut h = DefaultHasher::new(); toml.hash(&mut h); h.finish()
             };
-            self.config_hashes.insert(ep.node_id.clone(), hash);
+            pending.push((ep.node_id.clone(),
+                          node.advanced.paths.unwrap_or(4), hash));
+        }
+        for (id, paths, hash) in pending {
+            self.rendered_paths.insert(id.clone(), paths);
+            self.config_hashes.insert(id, hash);
         }
         // Remove stale tomls (disabled/deleted nodes' credentials).
         let live: HashSet<String> = eps.iter()
@@ -1334,23 +1539,51 @@ impl CoreManager {
     }
 
     pub fn start_all(&mut self, state: &AppState) -> Result<Value, String> {
-        let validation = self.render_all(state)?;
+        // Desired-running first: if render/spawn fails (DNS down,
+        // transient config), stopped stays false and the watchdog
+        // retries with backoff. Previously stopped=true initial
+        // value survived a failed first start and watchdog read it
+        // as manual stop, never retrying.
         self.stopped = false;
-        // yamabiko first: Concord groups may select a tsubasa outbound immediately.
-        self.sync_yamabiko(state)?;
-        if !self.concord.running() {
-            self.concord.spawn(&state.settings.concord_bin, &[
-                "run".into(), "-c".into(), self.concord_config_path().to_string_lossy().into_owned(),
-                "-d".into(), self.concord_home().to_string_lossy().into_owned(),
-            ], &[])?;
-        }
-        Ok(validation)
+        let result = (|| -> Result<Value, String> {
+            let validation = self.render_all(state)?;
+            // yamabiko first: Concord groups may select a tsubasa
+            // outbound immediately.
+            self.sync_yamabiko(state)?;
+            if !self.concord.running() {
+                self.concord.spawn(&state.settings.concord_bin, &[
+                    "run".into(), "-c".into(),
+                    self.concord_config_path().to_string_lossy().into_owned(),
+                    "-d".into(),
+                    self.concord_home().to_string_lossy().into_owned(),
+                ], &[])?;
+                // spawn() only proves exec succeeded. A Concord that
+                // exits instantly (bad profile, port taken) must be
+                // a start failure here, or note_start_result clears
+                // lastStartError/backoff and the watchdog never
+                // retries a router that is actually down.
+                std::thread::sleep(Duration::from_millis(700));
+                if !self.concord.running() {
+                    return Err(format!("Concord 启动后立即退出: {}",
+                        self.concord.last_error.clone()
+                            .unwrap_or_else(|| "进程退出".into())));
+                }
+            }
+            Ok(validation)
+        })();
+        self.note_start_result(&result);
+        result
     }
     /// Restart only Concord (e.g. controller bind address changed; SIGHUP
     /// reload cannot be relied on to rebind the controller listener).
     pub fn restart_concord(&mut self, state: &AppState) -> Result<Value, String> {
         let validation = self.render_all(state)?;
-        self.stopped = false;
+        if self.stopped {
+            // Explicit stop is sticky (same as reload): a settings
+            // edit (controller bind) only re-renders, it must not
+            // resurrect cores the user stopped.
+            return Ok(validation);
+        }
         self.sync_yamabiko(state)?;
         self.concord.stop();
         self.concord.spawn(&state.settings.concord_bin, &[
@@ -1407,38 +1640,91 @@ impl CoreManager {
             }
         }
         let sleep_enabled = state.settings.yamabiko_idle_sleep_mins > 0;
-        for (proc, ep) in self.yamabiko.iter_mut().zip(&eps) {
+        // Processes spawned by this sync, liveness-checked together
+        // after the loop (one 700ms wait, not one per node).
+        let mut spawned: Vec<usize> = Vec::new();
+        for (idx, (proc, ep)) in self.yamabiko.iter_mut().zip(&eps).enumerate() {
             if let Some(e) = wake_errors.get(&ep.node_id) {
                 // No wake listener -> sleeping would be unrecoverable
                 // (e.g. an orphaned old yamabiko still holds the port
-                // after upgrade). Keep yamabiko running instead.
+                // after upgrade). Keep yamabiko resident instead --
+                // but a wake-bind failure must not skip applying a
+                // diverged config to the resident process below.
                 proc.last_error = Some(e.clone());
             }
-            if proc.running() && wake_errors.contains_key(&ep.node_id) {
-                // Resident fallback already running; keep wake error
-                // visible (spawn() clears last_error on success).
-                proc.last_error = wake_errors.get(&ep.node_id).cloned();
-                self.sleeping.remove(&ep.node_id);
-                continue;
-            }
+            // We stopped a running process to apply its new config:
+            // the sleep/fresh checks below must not park it instead
+            // of respawning (spawned_hash may be cleared, which the
+            // fresh-node check would misread as never-started).
+            let mut restarting = false;
             if proc.running() {
                 // Stale sleeping flag (slow bind after wake timeout):
                 // a running yamabiko is awake by definition.
                 self.sleeping.remove(&ep.node_id);
-                // Restart only this node when its rendered config
-                // changed (node edit / adaptive paths switch).
-                if self.config_hashes.get(&ep.node_id)
-                    != self.spawned_hashes.get(&ep.node_id)
-                    && self.spawned_hashes.contains_key(&ep.node_id) {
-                    proc.stop();
+                // Config diverged from what this process loaded
+                // (node edit / adaptive switch / cleared spawned
+                // hash after a rejected hot-apply): hot-apply via
+                // the 313 control socket when yamabiko confirms
+                // nothing waits for a restart. Live connections
+                // survive a hot-apply; only no-socket / restart-
+                // required outcomes fall back to a restart.
+                if config_diverged(self.config_hashes.get(&ep.node_id),
+                                   self.spawned_hashes.get(&ep.node_id)) {
+                    match hot_apply_yamabiko_config(&self.dir, &ep.node_id) {
+                        Ok(()) => {
+                            eprintln!("[cores] yamabiko {} 配置热调生效不重启",
+                                      ep.name);
+                            proc.logs.push(format!(
+                                "[cores] {} 配置热调生效（连接不断）", ep.name));
+                            match self.config_hashes.get(&ep.node_id) {
+                                Some(h) => { self.spawned_hashes
+                                    .insert(ep.node_id.clone(), *h); }
+                                None => { self.spawned_hashes
+                                    .remove(&ep.node_id); }
+                            }
+                            self.render_err_logged.remove(&ep.node_id);
+                            continue;
+                        }
+                        Err(e) if e.is_invalid() => {
+                            // Rejected config: keep the healthy old
+                            // process (restarting would spawn into
+                            // the same bad config and kill live
+                            // connections), surface the error, and
+                            // clear spawned_hash so reconciliation
+                            // retries once the config is fixed.
+                            let msg = e.message().to_string();
+                            if self.render_err_logged.get(&ep.node_id)
+                                != Some(&msg) {
+                                eprintln!("[cores] yamabiko {} 配置被拒，保留旧进程: {msg}",
+                                          ep.name);
+                                proc.logs.push(format!(
+                                    "[cores] {} 配置被拒，保留旧进程: {msg}",
+                                    ep.name));
+                                self.render_err_logged
+                                    .insert(ep.node_id.clone(), msg.clone());
+                            }
+                            proc.last_error = Some(match wake_errors.get(&ep.node_id) {
+                                Some(w) => combine_errors(w, &msg),
+                                None => msg,
+                            });
+                            self.spawned_hashes.remove(&ep.node_id);
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("[cores] yamabiko {} 热调失败回退重启: {e}",
+                                      ep.name);
+                            proc.stop();
+                            restarting = true;
+                        }
+                    }
                 } else { continue; }
             }
-            if sleep_enabled
+            if !restarting && sleep_enabled
                 && self.wake_listeners.contains_key(&ep.node_id)
                 && self.sleeping.contains(&ep.node_id) {
                 continue; // already sleeping; traffic wakes it
             }
-            if sleep_enabled
+            if !restarting && sleep_enabled
                 && self.wake_listeners.contains_key(&ep.node_id)
                 && !self.spawned_hashes.contains_key(&ep.node_id) {
                 // Fresh node: start sleeping, routing traffic wakes it.
@@ -1451,6 +1737,7 @@ impl CoreManager {
             let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
             match Self::spawn_yamabiko(proc, state, &cfg) {
                 Ok(()) => {
+                    spawned.push(idx);
                     self.sleeping.remove(&ep.node_id);
                     if let Some(h) = self.config_hashes.get(&ep.node_id) {
                         self.spawned_hashes.insert(ep.node_id.clone(), *h);
@@ -1460,10 +1747,41 @@ impl CoreManager {
                     proc.last_error = Some(e.clone());
                     eprintln!("[cores] yamabiko {} spawn failed: {e}", ep.name);
                     self.sleeping.insert(ep.node_id.clone());
+                    self.spawned_hashes.remove(&ep.node_id);
                 }
             }
             if let Some(e) = wake_errors.get(&ep.node_id) {
-                proc.last_error = Some(e.clone());
+                // Keep the wake error visible without hiding a spawn
+                // error behind it (spawn() clears last_error).
+                proc.last_error = Some(match &proc.last_error {
+                    Some(prev) => combine_errors(e, prev),
+                    None => e.clone(),
+                });
+            }
+        }
+        // spawn() only proves exec succeeded: a yamabiko that exits
+        // instantly on its config must not stay registered as
+        // running with spawned_hash stamped. Mark it sleeping with
+        // the exit error and clear spawned_hash so wake/adaptive
+        // reconciliation retries instead of trusting a dead process.
+        if !spawned.is_empty() {
+            std::thread::sleep(Duration::from_millis(700));
+            for idx in spawned {
+                let ep = &eps[idx];
+                if !self.yamabiko[idx].running() {
+                    let exit = self.yamabiko[idx].last_error.clone()
+                        .unwrap_or_else(|| "进程启动后立即退出".into());
+                    let msg = match wake_errors.get(&ep.node_id) {
+                        Some(w) => combine_errors(w, &exit),
+                        None => exit,
+                    };
+                    eprintln!("[cores] yamabiko {} 启动后立即退出: {msg}", ep.name);
+                    self.yamabiko[idx].logs.push(format!(
+                        "[cores] {} 启动后立即退出: {msg}", ep.name));
+                    self.yamabiko[idx].last_error = Some(msg);
+                    self.sleeping.insert(ep.node_id.clone());
+                    self.spawned_hashes.remove(&ep.node_id);
+                }
             }
         }
         Ok(())
@@ -1487,18 +1805,54 @@ impl CoreManager {
         self.idle_since.remove(node_id);
         if self.yamabiko.get_mut(i).map(|p| p.running()).unwrap_or(false) {
             self.sleeping.remove(node_id);
-            // Spawned but not yet bound (adaptive restart window):
-            // wait for the SOCKS port instead of dropping the conn.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if TcpStream::connect_timeout(
-                    &std::net::SocketAddr::from(([127, 0, 0, 1], ep.internal_socks_port)),
-                    Duration::from_millis(200)).is_ok() {
-                    return Ok(());
+            // Reconcile divergence before declaring the node ready:
+            // a running process on a stale config (edit landed while
+            // it was up, earlier hot-apply rejected) must get the
+            // new config hot-applied / restarted here, not serve
+            // traffic on the old one forever. Render first so the
+            // hash reflects current state; on render/sync failure
+            // the old process keeps serving and the error stays
+            // visible in last_error instead of dropping the wake.
+            match self.render_yamabiko_configs(state) {
+                Ok(()) => {
+                    if config_diverged(self.config_hashes.get(node_id),
+                                       self.spawned_hashes.get(node_id)) {
+                        if let Err(e) = self.sync_yamabiko(state) {
+                            eprintln!("[cores] yamabiko {} 分叉对账失败，保留旧进程: {e}",
+                                      ep.name);
+                            if let Some(proc) = self.yamabiko.get_mut(i) {
+                                proc.last_error = Some(format!(
+                                    "配置对账失败，保留旧进程: {e}"));
+                            }
+                        }
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                Err(e) => {
+                    eprintln!("[cores] yamabiko {} 渲染失败，保留旧进程: {e}",
+                              ep.name);
+                    if let Some(proc) = self.yamabiko.get_mut(i) {
+                        proc.last_error = Some(format!(
+                            "渲染 yamabiko 配置失败，保留旧进程: {e}"));
+                    }
+                }
             }
-            return Err("yamabiko SOCKS 端口未就绪".into());
+            if self.yamabiko.get_mut(i).map(|p| p.running()).unwrap_or(false) {
+                // Spawned but not yet bound (adaptive restart window):
+                // wait for the SOCKS port instead of dropping the conn.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if TcpStream::connect_timeout(
+                        &std::net::SocketAddr::from(([127, 0, 0, 1], ep.internal_socks_port)),
+                        Duration::from_millis(200)).is_ok() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                return Err("yamabiko SOCKS 端口未就绪".into());
+            }
+            // Reconciliation restarted it and the new process died
+            // (sync marked it sleeping): fall through to the wake
+            // spawn below for one immediate retry at busy paths.
         }
         // Wake implies traffic: start at busy paths, not the frozen
         // idle value, or adaptive upgrade restarts yamabiko 30s later
@@ -1553,10 +1907,22 @@ impl CoreManager {
                          samples: &HashMap<String, NodeSample>) {
         if self.stopped { return; }
         let eps = tsubasa_endpoints(state);
-        if self.yamabiko_ids != eps.iter().map(|e| e.node_id.clone()).collect::<Vec<_>>()
+        let aligned = self.yamabiko_ids
+            == eps.iter().map(|e| e.node_id.clone()).collect::<Vec<_>>();
+        // A running node whose rendered config diverged from what it
+        // loaded (edit outside reload, rejected hot-apply cleared
+        // spawned_hash) reconciles via sync; sleeping nodes are
+        // excluded -- they pick the config up on wake, and syncing
+        // them every tick would re-render forever without progress.
+        let diverged_running = aligned && eps.iter().enumerate().any(|(i, ep)|
+            self.yamabiko.get_mut(i).map(|p| p.running()).unwrap_or(false)
+                && config_diverged(self.config_hashes.get(&ep.node_id),
+                                   self.spawned_hashes.get(&ep.node_id)));
+        if !aligned
             // Retry wake listeners that failed to bind earlier
             // (port freed since): otherwise the node is dead forever.
-            || eps.iter().any(|e| !self.wake_listeners.contains_key(&e.node_id)) {
+            || eps.iter().any(|e| !self.wake_listeners.contains_key(&e.node_id))
+            || diverged_running {
             // On render/sync failure keep the old processes and retry
             // next tick: syncing against stale/missing tomls (or with
             // a misaligned process table) stops/spawns wrong nodes.
@@ -1694,27 +2060,106 @@ impl CoreManager {
                     continue;
                 }
                 self.render_err_logged.remove(&ep.node_id);
+                // Hot-apply via the 313 control socket first: paths
+                // changes in effect without dropping connections.
+                // Old kernels (no socket) or restart-required
+                // settings fall back to a process restart; a
+                // rejected (invalid) config keeps the old process.
+                let running = self.yamabiko.get_mut(i)
+                    .map(|p| p.running()).unwrap_or(false);
+                if running {
+                    match hot_apply_yamabiko_config(&self.dir, &ep.node_id) {
+                        Ok(()) => {
+                            let msg = format!(
+                                "[adaptive-paths] {} paths -> {} 热调生效不重启 ({})",
+                                ep.name, new_paths, reason);
+                            eprintln!("{msg}");
+                            if let Some(proc) = self.yamabiko.get_mut(i) {
+                                proc.logs.push(msg);
+                            }
+                            match self.config_hashes.get(&ep.node_id) {
+                                Some(h) => { self.spawned_hashes
+                                    .insert(ep.node_id.clone(), *h); }
+                                None => { self.spawned_hashes
+                                    .remove(&ep.node_id); }
+                            }
+                            continue;
+                        }
+                        Err(e) if e.is_invalid() => {
+                            // Keep the healthy old process; clearing
+                            // spawned_hash makes the divergence
+                            // check at the top of the next tick
+                            // retry via sync once fixed.
+                            let msg = e.message().to_string();
+                            if self.render_err_logged.get(&ep.node_id)
+                                != Some(&msg) {
+                                eprintln!("[adaptive-paths] {} 配置被拒，保留旧进程: {msg}",
+                                          ep.name);
+                                if let Some(proc) = self.yamabiko.get_mut(i) {
+                                    proc.logs.push(format!(
+                                        "[adaptive-paths] {} 配置被拒，保留旧进程: {msg}",
+                                        ep.name));
+                                }
+                                self.render_err_logged
+                                    .insert(ep.node_id.clone(), msg.clone());
+                            }
+                            if let Some(proc) = self.yamabiko.get_mut(i) {
+                                proc.last_error = Some(msg);
+                            }
+                            self.spawned_hashes.remove(&ep.node_id);
+                            continue;
+                        }
+                        Err(e) => eprintln!(
+                            "[adaptive-paths] {} 热调失败回退重启: {e}", ep.name),
+                    }
+                }
                 let msg = format!("[adaptive-paths] {} paths -> {} ({})",
                     ep.name, new_paths, reason);
                 eprintln!("{msg}");
                 if let Some(proc) = self.yamabiko.get_mut(i) { proc.logs.push(msg); }
-                let mut spawned = false;
+                let mut spawn_result: Result<(), String> =
+                    Err("自适应 paths 重启 yamabiko 失败".into());
                 if let Some(proc) = self.yamabiko.get_mut(i) {
                     proc.stop();
                     let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
-                    spawned = Self::spawn_yamabiko(proc, state, &cfg).is_ok();
-                    if !spawned {
-                        proc.last_error = Some("自适应 paths 重启 yamabiko 失败".into());
-                    }
+                    spawn_result = Self::spawn_yamabiko(proc, state, &cfg);
                 }
-                if spawned {
-                    if let Some(h) = self.config_hashes.get(&ep.node_id) {
-                        self.spawned_hashes.insert(ep.node_id.clone(), *h);
+                match spawn_result {
+                    Ok(()) => {
+                        // Instant-exit check, same as sync: a dead
+                        // process must not keep spawned_hash stamped
+                        // as if the new paths were live.
+                        std::thread::sleep(Duration::from_millis(700));
+                        if self.yamabiko.get_mut(i)
+                            .map(|p| p.running()).unwrap_or(false) {
+                            if let Some(h) = self.config_hashes.get(&ep.node_id) {
+                                self.spawned_hashes.insert(ep.node_id.clone(), *h);
+                            }
+                        } else {
+                            let exit = self.yamabiko.get_mut(i)
+                                .and_then(|p| p.last_error.clone())
+                                .unwrap_or_else(|| "进程启动后立即退出".into());
+                            eprintln!("[adaptive-paths] {} 重启后立即退出: {exit}",
+                                      ep.name);
+                            if let Some(proc) = self.yamabiko.get_mut(i) {
+                                proc.logs.push(format!(
+                                    "[adaptive-paths] {} 重启后立即退出: {exit}",
+                                    ep.name));
+                                proc.last_error = Some(exit);
+                            }
+                            // Let the next wake retry instead of
+                            // staying dead.
+                            self.sleeping.insert(ep.node_id.clone());
+                            self.spawned_hashes.remove(&ep.node_id);
+                        }
                     }
-                } else {
-                    // Let the next wake retry instead of staying dead.
-                    self.sleeping.insert(ep.node_id.clone());
-                    self.spawned_hashes.remove(&ep.node_id);
+                    Err(e) => {
+                        if let Some(proc) = self.yamabiko.get_mut(i) {
+                            proc.last_error = Some(e);
+                        }
+                        self.sleeping.insert(ep.node_id.clone());
+                        self.spawned_hashes.remove(&ep.node_id);
+                    }
                 }
             }
         }
@@ -1728,6 +2173,11 @@ impl CoreManager {
     }
     pub fn stop_all(&mut self) {
         self.stopped = true;
+        self.next_start_retry = None;
+        self.start_failures = 0;
+        // A deliberate stop is not a start failure: the stale error
+        // must not linger in status as if the router were broken.
+        self.last_start_error = None;
         self.concord.stop();
         for p in &mut self.yamabiko { p.stop(); }
         // Otherwise wake listeners would resurrect yamabiko after stop.
@@ -1756,10 +2206,23 @@ impl CoreManager {
         self.sync_yamabiko(state)?;
         if self.concord.running() {
             #[cfg(unix)]
-            if let Some(pid) = self.concord.pid() {
-                let _ = Command::new("kill").args(["-HUP", &pid.to_string()]).status();
+            {
+                // A failed SIGHUP (process died between the running
+                // check and the signal, kill missing) means Concord
+                // never saw the new profile; reporting success here
+                // left the panel believing the edit was live.
+                let pid = self.concord.pid()
+                    .ok_or("Concord 运行中但无 pid，无法 SIGHUP 重载")?;
+                sighup(pid)?;
             }
-        } else if state.settings.auto_start_cores {
+        } else {
+            // Desired-running (not stopped, checked above) but
+            // Concord is down -- it died, or a previous start
+            // failed. A reload is the user's explicit apply action,
+            // so try to start it directly instead of gating on
+            // auto_start_cores (that setting governs boot, and
+            // gating here left a desired-running router down with
+            // only yamabiko synced).
             self.start_all(state)?;
         }
         Ok(validation)
@@ -1839,6 +2302,8 @@ impl CoreManager {
         }
         let st = &state.settings;
         json!({"concord": self.concord.status_json(), "tsubasa": nodes,
+            "desiredRunning": !self.stopped,
+            "lastStartError": self.last_start_error,
             "effectiveSettings": {
                 "adaptivePaths": st.adaptive_paths,
                 "adaptiveIdlePaths": st.adaptive_idle_paths,
@@ -2039,9 +2504,22 @@ fn http_get_json_timeout(addr: &str, path: &str, bearer: Option<&str>,
     serde_json::from_str(&body).map_err(|e| format!("JSON 解析失败: {e}"))
 }
 
-/// HTTP GET over a Unix socket (yamabiko 313 control plane).
-fn unix_get_json(sock: &std::path::Path, path: &str, timeout: Duration)
-    -> Result<Value, String>
+/// yamabiko /status probe shared by panel and SSH menu: 313 full
+/// control plane is the Unix socket beside the config; TCP control
+/// still answers /status read-only; 312- only has TCP.
+pub fn probe_yamabiko_status(sock: &std::path::Path, control_port: u16,
+                             timeout: Duration) -> Result<Value, String> {
+    unix_get_json(sock, "/status", timeout).or_else(|sock_err| {
+        http_get_json_timeout(&format!("127.0.0.1:{control_port}"),
+                              "/status", None, timeout)
+            .map_err(|tcp_err| format!("socket: {sock_err}; tcp: {tcp_err}"))
+    })
+}
+
+/// HTTP over a Unix socket (yamabiko 313 control plane).
+fn unix_http(sock: &std::path::Path, method: &str, path: &str,
+             body: Option<&str>, timeout: Duration)
+    -> Result<(u16, String), String>
 {
     #[cfg(unix)]
     {
@@ -2052,7 +2530,14 @@ fn unix_get_json(sock: &std::path::Path, path: &str, timeout: Duration)
         let mut stream = UnixStream::connect(sock)
             .map_err(|e| format!("连接 {} 失败: {e}", sock.display()))?;
         stream.set_write_timeout(Some(timeout)).ok();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(b) = body {
+            req.push_str(&format!(
+                "Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n",
+                b.len()));
+        }
+        req.push_str("\r\n");
+        if let Some(b) = body { req.push_str(b); }
         stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         let mut raw: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 16384];
@@ -2075,12 +2560,178 @@ fn unix_get_json(sock: &std::path::Path, path: &str, timeout: Duration)
         let (head, body) = split_http(&raw);
         let status: u16 = head.split_whitespace().nth(1)
             .and_then(|s| s.parse().ok()).unwrap_or(0);
-        if status >= 400 { return Err(format!("HTTP {status}: {body}")); }
-        return serde_json::from_str(&body)
-            .map_err(|e| format!("JSON 解析失败: {e}"));
+        return Ok((status, body));
     }
     #[cfg(not(unix))]
     Err("unix socket 不可用".into())
+}
+fn unix_get_json(sock: &std::path::Path, path: &str, timeout: Duration)
+    -> Result<Value, String>
+{
+    let (status, body) = unix_http(sock, "GET", path, None, timeout)?;
+    if status >= 400 { return Err(format!("HTTP {status}: {body}")); }
+    serde_json::from_str(&body).map_err(|e| format!("JSON 解析失败: {e}"))
+}
+
+/// Why a hot-apply did not take. The distinction decides whether
+/// the caller may restart the process:
+/// - `Invalid`: yamabiko rejected the new config (POST /config 400)
+///   or the rendered file is unreadable. Restarting would kill the
+///   healthy old process and spawn one that exits on the same bad
+///   config, so the caller keeps the old process, surfaces the
+///   error and clears spawned_hash so reconciliation retries once
+///   the config is fixed.
+/// - `RestartNeeded`: saved, but some setting only takes effect on
+///   restart (or the reply/status shape cannot confirm otherwise).
+/// - `Unavailable`: no control socket (<=312) or it did not answer;
+///   the only way to apply the saved config is a restart.
+#[derive(Debug)]
+pub enum HotApplyError {
+    Invalid(String),
+    RestartNeeded(String),
+    Unavailable(String),
+}
+impl HotApplyError {
+    pub fn message(&self) -> &str {
+        match self {
+            HotApplyError::Invalid(m)
+            | HotApplyError::RestartNeeded(m)
+            | HotApplyError::Unavailable(m) => m,
+        }
+    }
+    pub fn is_invalid(&self) -> bool {
+        matches!(self, HotApplyError::Invalid(_))
+    }
+}
+impl std::fmt::Display for HotApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for HotApplyError {}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PostOutcome { InEffect, RestartRequired, Unknown }
+/// Judge a POST /config reply by its suffix ("saved N bytes: in
+/// effect" vs "...: restart required: socks-listen"). A restart
+/// mention anywhere after the save confirmation wins over a partial
+/// "in effect" (some settings live, some pending); explicit
+/// negations ("no restart required") do not count.
+fn classify_post_response(resp: &str) -> PostOutcome {
+    let lower = resp.to_lowercase();
+    let cleaned = lower
+        .replace("no restart required", "")
+        .replace("restart not required", "")
+        .replace("without restart", "")
+        .replace("no restart needed", "");
+    if cleaned.contains("restart") {
+        return PostOutcome::RestartRequired;
+    }
+    if lower.contains("in effect") {
+        return PostOutcome::InEffect;
+    }
+    PostOutcome::Unknown
+}
+/// /status settings shape must be complete before it can confirm a
+/// hot-apply: a missing/renamed `restart` or `problem` field used
+/// to default to empty and report success for a config that was in
+/// fact still waiting for a restart. Returns (restart, problem).
+fn validate_status_shape(st: &Value) -> Result<(Vec<String>, String), String> {
+    let settings = st.get("settings").and_then(|v| v.as_object())
+        .ok_or("yamabiko /status 缺少 settings 对象，无法确认热调")?;
+    let restart = settings.get("restart").and_then(|v| v.as_array())
+        .ok_or("yamabiko /status settings.restart 不是数组，无法确认热调")?;
+    let mut names = Vec::new();
+    for item in restart {
+        names.push(item.as_str()
+            .ok_or("yamabiko /status settings.restart 含非字符串，无法确认热调")?
+            .to_string());
+    }
+    let problem = settings.get("problem").and_then(|v| v.as_str())
+        .ok_or("yamabiko /status settings.problem 不是字符串，无法确认热调")?;
+    Ok((names, problem.to_string()))
+}
+
+/// Hot-apply a rendered yamabiko config via the 313 control socket
+/// (POST /config: "in effect as saved, what is open stays open").
+/// Verified against official 313.34: POSTing the TOML with a new
+/// `paths` logs "in effect as saved: paths", same pid, and
+/// /status settings.restart stays empty.
+pub fn hot_apply_yamabiko_config(dir: &std::path::Path, node_id: &str)
+    -> Result<(), HotApplyError>
+{
+    let cfg = dir.join("yamabiko").join(format!("{node_id}.toml"));
+    let sock = dir.join("yamabiko").join(format!("{node_id}.sock"));
+    let body = std::fs::read_to_string(&cfg)
+        .map_err(|e| HotApplyError::Invalid(
+            format!("读 {} 失败: {e}", cfg.display())))?;
+    let (status, resp) = unix_http(&sock, "POST", "/config", Some(&body),
+                                   Duration::from_secs(5))
+        .map_err(HotApplyError::Unavailable)?;
+    if status == 400 {
+        // Invalid config: yamabiko kept the old settings. The
+        // caller must not restart into the same bad config.
+        return Err(HotApplyError::Invalid(
+            format!("POST /config HTTP 400: {}", resp.trim())));
+    }
+    if status >= 400 {
+        return Err(HotApplyError::RestartNeeded(
+            format!("POST /config HTTP {status}: {}", resp.trim())));
+    }
+    match classify_post_response(&resp) {
+        PostOutcome::RestartRequired => {
+            return Err(HotApplyError::RestartNeeded(format!(
+                "yamabiko 仍需重启才生效: {}", resp.trim())));
+        }
+        PostOutcome::Unknown => {
+            return Err(HotApplyError::RestartNeeded(format!(
+                "POST /config 未确认生效: {}", resp.trim())));
+        }
+        PostOutcome::InEffect => {}
+    }
+    // POST already confirmed "in effect" by its suffix; a /status
+    // fetch failure after that must not turn a successful hot-apply
+    // into a connection-killing restart. Only a status reply that
+    // actually arrived is judged, and its shape must be complete.
+    let st = match unix_get_json(&sock, "/status", Duration::from_secs(2)) {
+        Ok(st) => st,
+        Err(_) => return Ok(()),
+    };
+    let (restart, problem) = validate_status_shape(&st)
+        .map_err(HotApplyError::RestartNeeded)?;
+    if !restart.is_empty() {
+        return Err(HotApplyError::RestartNeeded(
+            format!("yamabiko 仍需重启才生效: {restart:?}")));
+    }
+    if !problem.is_empty() {
+        return Err(HotApplyError::RestartNeeded(
+            format!("yamabiko 设置未生效: {problem}")));
+    }
+    Ok(())
+}
+
+/// Rendered config vs the config the running process was spawned /
+/// hot-applied with. `None` on either side (never rendered, or
+/// spawned_hash cleared after a rejected hot-apply / instant exit)
+/// counts as diverged whenever the other side is known, so
+/// reconciliation retries instead of treating the node as settled.
+fn config_diverged(config: Option<&u64>, spawned: Option<&u64>) -> bool {
+    config != spawned
+}
+fn combine_errors(first: &str, second: &str) -> String {
+    if first == second { first.to_string() }
+    else { format!("{first}; {second}") }
+}
+
+/// SIGHUP a process, surfacing a non-zero kill exit (no such
+/// process, permission) instead of silently pretending the reload
+/// was delivered.
+#[cfg(unix)]
+fn sighup(pid: u32) -> Result<(), String> {
+    let status = Command::new("kill").args(["-HUP", &pid.to_string()])
+        .status().map_err(|e| format!("SIGHUP Concord (pid {pid}) 失败: {e}"))?;
+    if status.success() { Ok(()) }
+    else { Err(format!("SIGHUP Concord (pid {pid}) 失败: {status}")) }
 }
 
 /// Fetch a subscription with curl (TLS handled by the system tool, size-capped).
@@ -2180,6 +2831,187 @@ mod adaptive_tests {
             assert_eq!(st.validate().is_ok(), ok, "threads={v}");
         }
     }
+
+    /// Fake 313 control socket for hot-apply tests: answers POST
+    /// /config with (post_status, post_body), then GET /status with
+    /// status_body -- or drops the listener after the POST when
+    /// status_body is None (status fetch then fails to connect).
+    #[cfg(unix)]
+    fn serve_hot(dir: &std::path::Path, post_status: u16, post_body: &'static str,
+                 status_body: Option<&'static str>)
+        -> std::thread::JoinHandle<Vec<String>>
+    {
+        use std::os::unix::net::UnixListener;
+        std::fs::create_dir_all(dir.join("yamabiko")).unwrap();
+        let sock = dir.join("yamabiko").join("n1.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            let rounds = if status_body.is_some() { 2 } else { 1 };
+            for round in 0..rounds {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read headers, then Content-Length body.
+                let mut need = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    if need.is_none() {
+                        if let Some(pos) = text.find("\r\n\r\n") {
+                            let len: usize = text[..pos].lines()
+                                .find_map(|l| l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse().ok()))
+                                .unwrap_or(0);
+                            need = Some(pos + 4 + len);
+                        }
+                    }
+                    if need.map(|t| buf.len() >= t).unwrap_or(false) { break; }
+                }
+                reqs.push(String::from_utf8_lossy(&buf).into_owned());
+                let (code, body) = if round == 0 {
+                    (post_status, post_body.to_string())
+                } else {
+                    (200, status_body.unwrap().to_string())
+                };
+                let resp = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                   body.len(), body);
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            reqs
+        })
+    }
+    #[cfg(unix)]
+    fn hot_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tsu-hot-{tag}-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(
+                std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("yamabiko")).unwrap();
+        std::fs::write(dir.join("yamabiko").join("n1.toml"),
+                       "paths = 1\n").unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_apply_posts_config_and_checks_restart() {
+        let dir = hot_dir("basic");
+        let ok_status = "{\"settings\":{\"problem\":\"\",\"restart\":[]}}";
+        let h = serve_hot(&dir, 200, "saved 10 bytes: in effect", Some(ok_status));
+        hot_apply_yamabiko_config(&dir, "n1").unwrap();
+        let reqs = h.join().unwrap();
+        assert!(reqs[0].starts_with("POST /config"), "{}", reqs[0]);
+        assert!(reqs[0].contains("paths = 1"), "{}", reqs[0]);
+        assert!(reqs[1].starts_with("GET /status"), "{}", reqs[1]);
+        // Restart-required setting -> RestartNeeded so caller restarts.
+        let h = serve_hot(&dir, 200, "saved 10 bytes: in effect",
+            Some("{\"settings\":{\"problem\":\"\",\"restart\":[\"socks-listen\"]}}"));
+        let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+        assert!(matches!(err, HotApplyError::RestartNeeded(_)), "{err}");
+        assert!(err.message().contains("仍需重启"), "{err}");
+        let _ = h.join();
+        // No socket (<=312) -> Unavailable, caller restarts.
+        let _ = std::fs::remove_file(dir.join("yamabiko").join("n1.sock"));
+        let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+        assert!(matches!(err, HotApplyError::Unavailable(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_apply_invalid_config_is_distinct_from_restart() {
+        let dir = hot_dir("invalid");
+        // POST 400: caller must keep the old process, not restart.
+        let h = serve_hot(&dir, 400, "invalid config: paths out of range", None);
+        let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+        assert!(err.is_invalid(), "{err}");
+        assert!(err.message().contains("invalid config"), "{err}");
+        let _ = h.join();
+        // Other HTTP errors still fall back to restart.
+        let h = serve_hot(&dir, 404, "not found", None);
+        let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+        assert!(matches!(err, HotApplyError::RestartNeeded(_)), "{err}");
+        let _ = h.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_apply_status_shape_must_be_complete() {
+        let dir = hot_dir("shape");
+        // Missing restart/problem used to default to empty = success.
+        for body in ["{}",
+                     "{\"settings\":{}}",
+                     "{\"settings\":{\"restart\":[]}}",
+                     "{\"settings\":{\"problem\":\"\"}}",
+                     "{\"settings\":{\"problem\":\"\",\"restart\":\"socks\"}}",
+                     "{\"settings\":{\"problem\":1,\"restart\":[]}}",
+                     "{\"settings\":{\"problem\":\"\",\"restart\":[1]}}"] {
+            let h = serve_hot(&dir, 200, "saved 10 bytes: in effect", Some(body));
+            let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+            assert!(matches!(err, HotApplyError::RestartNeeded(_)),
+                    "{body} -> {err}");
+            let _ = h.join();
+        }
+        // Non-empty problem with complete shape -> restart fallback.
+        let h = serve_hot(&dir, 200, "saved 10 bytes: in effect",
+            Some("{\"settings\":{\"problem\":\"listen failed\",\"restart\":[]}}"));
+        let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+        assert!(err.message().contains("listen failed"), "{err}");
+        let _ = h.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_apply_post_suffix_decides_when_status_fails() {
+        let dir = hot_dir("suffix");
+        // POST confirmed in effect, /status unreachable: success,
+        // no connection-killing restart.
+        let h = serve_hot(&dir, 200, "saved 10 bytes: in effect", None);
+        hot_apply_yamabiko_config(&dir, "n1").unwrap();
+        let _ = h.join();
+        // POST suffix says restart pending: restart even though
+        // /status cannot be fetched to confirm.
+        let h = serve_hot(&dir, 200,
+            "saved 10 bytes: in effect; restart required: socks-listen", None);
+        let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+        assert!(matches!(err, HotApplyError::RestartNeeded(_)), "{err}");
+        let _ = h.join();
+        // Unrecognised suffix: cannot confirm, restart.
+        let h = serve_hot(&dir, 200, "saved 10 bytes", None);
+        let err = hot_apply_yamabiko_config(&dir, "n1").unwrap_err();
+        assert!(matches!(err, HotApplyError::RestartNeeded(_)), "{err}");
+        let _ = h.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_response_classification() {
+        assert_eq!(classify_post_response("saved 10 bytes: in effect"),
+                   PostOutcome::InEffect);
+        assert_eq!(classify_post_response(
+            "saved: in effect, no restart required"), PostOutcome::InEffect);
+        assert_eq!(classify_post_response(
+            "saved: restart required: socks-listen"),
+            PostOutcome::RestartRequired);
+        assert_eq!(classify_post_response(
+            "in effect as saved: paths; restart required: listen"),
+            PostOutcome::RestartRequired);
+        assert_eq!(classify_post_response("saved 10 bytes"),
+                   PostOutcome::Unknown);
+        // Divergence: either side unknown counts when the other is set.
+        assert!(!config_diverged(None, None));
+        assert!(!config_diverged(Some(&7), Some(&7)));
+        assert!(config_diverged(Some(&7), None));
+        assert!(config_diverged(None, Some(&7)));
+        assert!(config_diverged(Some(&7), Some(&8)));
+    }
     #[test]
     fn normalize_paths_shapes() {
         let c = json!({"paths": [
@@ -2248,14 +3080,38 @@ mod adaptive_tests {
         assert!(ad.reason.contains("KiB/s") && ad.reason.contains("连接"));
     }
     #[test]
-    fn fresh_conn_guard_defers_downgrade_at_most_60s() {
+    fn fresh_conn_guard_defers_downgrade_one_tick() {
         let mut ad = AdaptivePaths::new(4);
         let t = t0();
         let cfg = AdaptiveCfg::default();
         ad.tick_cfg(t, 0, 1, true, &cfg, false);
         assert_eq!(ad.tick_cfg(t + Duration::from_secs(300), 0, 1, true, &cfg, true), None);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(359), 0, 1, true, &cfg, true), None);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(361), 0, 1, true, &cfg, true), Some(1));
+        assert!(ad.reason.contains("新连接保护"), "{}", ad.reason);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(309), 0, 1, true, &cfg, true), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(310), 0, 1, true, &cfg, true), Some(1));
+    }
+    #[test]
+    fn screenshot_low_rate_fresh_conns_still_downgrade() {
+        // User screenshot: 1 KiB/s, 11 conns, target 1, idle 120s,
+        // cooldown 30s, still 4 paths at 150/120s. Background churn
+        // keeps a <20s-old connection present at every tick
+        // (protected=true); that must defer at most one tick, not
+        // silently add 60s past the displayed idle deadline.
+        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 4,
+            idle_secs: 120, busy_secs: 5, busy_bps: 256 * 1024,
+            busy_conns: 15, cooldown_secs: 30 };
+        let mut ad = AdaptivePaths::new(4);
+        let t = t0();
+        let mut switched_at = None;
+        for sec in (0..=150).step_by(10) {
+            if ad.tick_cfg(t + Duration::from_secs(sec), 1024, 11,
+                           true, &cfg, true).is_some() {
+                switched_at = Some(sec);
+                break;
+            }
+        }
+        assert_eq!(switched_at, Some(130), "reason={}", ad.reason);
+        assert_eq!(ad.current, 1);
     }
     #[test]
     fn real_traffic_blocks_downgrade_and_resets_timer() {
@@ -2322,9 +3178,9 @@ mod adaptive_tests {
         assert!(!sleep_due(Some(t), t + Duration::from_secs(299), 300, 2 * 1024, false));
         // Meaningful rate or fresh-conn guard -> not due.
         assert!(!sleep_due(Some(t), t + Duration::from_secs(600), 300, 100 * 1024, false));
-        assert!(!sleep_due(Some(t), t + Duration::from_secs(330), 300, 0, true));
-        // Protection is bounded: 60s past due, sleep anyway.
-        assert!(sleep_due(Some(t), t + Duration::from_secs(361), 300, 0, true));
+        assert!(!sleep_due(Some(t), t + Duration::from_secs(305), 300, 0, true));
+        // Protection is bounded: one tick past due, sleep anyway.
+        assert!(sleep_due(Some(t), t + Duration::from_secs(310), 300, 0, true));
         assert!(!sleep_due(None, t + Duration::from_secs(600), 300, 0, false));
     }
     #[test]
@@ -2753,15 +3609,16 @@ mod adaptive_tests {
         (a, b)
     }
     #[test]
-    fn splice_either_direction_exit_shuts_down_both() {
-        // Client goes away, upstream stays open and silent: splice
-        // must return promptly instead of pinning on the upstream.
+    fn splice_stop_shuts_down_both() {
+        // External stop (listener shutdown): splice must return
+        // promptly instead of pinning on a silent upstream.
         let (mut client, splice_c) = tcp_pair();
         let (splice_u, mut upstream) = tcp_pair();
         upstream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let last = Arc::new(Mutex::new(Instant::now()));
         let bytes = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = splice(splice_c, splice_u, &last, &bytes, &stop);
@@ -2772,11 +3629,40 @@ mod adaptive_tests {
         upstream.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"hello");
         drop(client);
+        stop2.store(true, Ordering::Relaxed);
         rx.recv_timeout(Duration::from_secs(3))
-            .expect("splice pinned after client exit");
+            .expect("splice pinned after stop");
         // Upstream side was shut down too.
         let mut one = [0u8; 1];
         assert!(matches!(upstream.read(&mut one), Ok(0) | Err(_)));
+    }
+    #[test]
+    fn splice_half_close_drains_response() {
+        // Client half-closes its write side after the request and
+        // keeps reading: the upstream response must arrive complete.
+        let (mut client, splice_c) = tcp_pair();
+        let (splice_u, mut upstream) = tcp_pair();
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let bytes = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            let _ = splice(splice_c, splice_u, &last, &bytes, &stop);
+        });
+        client.write_all(b"request").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0u8; 7];
+        upstream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"request");
+        // Upstream sees EOF on its read side, then responds.
+        let mut one = [0u8; 1];
+        assert_eq!(upstream.read(&mut one).unwrap(), 0);
+        let payload = vec![b'x'; 100_000];
+        upstream.write_all(&payload).unwrap();
+        upstream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        client.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
     }
     #[test]
     fn finish_wake_refuses_when_listener_stopped() {
@@ -2815,5 +3701,438 @@ mod adaptive_tests {
         assert!(http_get_json_timeout(&format!("127.0.0.1:{port}"), "/",
             None, Duration::from_millis(500)).is_err());
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn cooldown_reason_remaining_is_max_of_idle_and_cooldown() {
+        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 4,
+            idle_secs: 60, cooldown_secs: 300, ..Default::default() };
+        let mut ad = AdaptivePaths::new(4);
+        let t = t0();
+        ad.last_switch = Some(t);
+        // Idle gate opens in 60s, cooldown in 300s: the displayed
+        // remaining wait must be the later of the two.
+        assert_eq!(ad.tick_cfg(t, 0, 0, true, &cfg, false), None);
+        assert!(ad.reason.contains("冷却还剩 300 秒"), "{}", ad.reason);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(50), 0, 0, true, &cfg, false), None);
+        assert!(ad.reason.contains("冷却还剩 250 秒"), "{}", ad.reason);
+        // Once cooldown is the shorter gate, plain idle countdown.
+        let cfg2 = AdaptiveCfg { cooldown_secs: 10, ..cfg };
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(50), 0, 0, true, &cfg2, false), None);
+        assert!(ad.reason.contains("已低档 50/60 秒后降档"), "{}", ad.reason);
+    }
+
+    #[test]
+    fn busy_le_idle_updates_reason() {
+        let cfg = AdaptiveCfg { idle_paths: 2, busy_paths: 2,
+            ..Default::default() };
+        let mut ad = AdaptivePaths::new(4);
+        ad.reason = "旧文案".into();
+        assert_eq!(ad.tick_cfg(t0(), 0, 0, true, &cfg, false), None);
+        assert_eq!(ad.current, 2);
+        assert!(ad.reason.contains("忙档 2 ≤ 空闲档 2"), "{}", ad.reason);
+        assert!(!ad.reason.contains("旧文案"), "{}", ad.reason);
+    }
+
+    #[cfg(unix)]
+    fn mgr_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tsu-mgr-{tag}-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(
+                std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[cfg(unix)]
+    fn one_node_state(port_base: u16) -> AppState {
+        let mut state = AppState::default();
+        state.settings.yamabiko_port_base = port_base;
+        let mut node = crate::model::TsubasaNode::default();
+        node.id = "n1".into(); node.name = "HK".into();
+        node.server = "s.example:15300".into(); node.password = "pw".into();
+        node.enabled = true; node.advanced.paths = Some(4);
+        state.tsubasa_nodes.push(node);
+        state
+    }
+    #[cfg(unix)]
+    fn sleep_proc() -> ManagedProcess {
+        let mut proc = ManagedProcess::new("yamabiko:HK");
+        proc.spawn("sleep", &["30".into()], &[]).unwrap();
+        proc
+    }
+    #[cfg(unix)]
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path,
+            std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+    #[cfg(unix)]
+    fn mgr_with_sleeping_proc(dir: PathBuf) -> CoreManager {
+        let mut mgr = CoreManager::new(dir);
+        mgr.stopped = false;
+        mgr.yamabiko_ids = vec!["n1".into()];
+        mgr.yamabiko = vec![sleep_proc()];
+        mgr
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_invalid_hot_apply_keeps_old_process() {
+        let dir = mgr_dir("sync-invalid");
+        std::fs::create_dir_all(dir.join("yamabiko")).unwrap();
+        std::fs::write(dir.join("yamabiko").join("n1.toml"), "paths = 1\n").unwrap();
+        let state = one_node_state(free_port());
+        let mut mgr = mgr_with_sleeping_proc(dir.clone());
+        mgr.config_hashes.insert("n1".into(), 2);
+        mgr.spawned_hashes.insert("n1".into(), 1);
+        let pid = mgr.yamabiko[0].pid();
+        let h = serve_hot(&dir, 400, "invalid config: bad paths", None);
+        mgr.sync_yamabiko(&state).unwrap();
+        let _ = h.join();
+        // Old process untouched, error surfaced, spawned cleared so
+        // reconciliation retries after the config is fixed.
+        assert!(mgr.yamabiko[0].running());
+        assert_eq!(mgr.yamabiko[0].pid(), pid);
+        assert!(mgr.yamabiko[0].last_error.as_deref()
+            .unwrap_or("").contains("invalid config"));
+        assert!(!mgr.spawned_hashes.contains_key("n1"));
+        assert!(!mgr.sleeping.contains("n1"));
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_wake_bind_failure_still_applies_config() {
+        let dir = mgr_dir("sync-wake-fail");
+        std::fs::create_dir_all(dir.join("yamabiko")).unwrap();
+        std::fs::write(dir.join("yamabiko").join("n1.toml"), "paths = 1\n").unwrap();
+        let base = free_port();
+        let _occupier = TcpListener::bind(("127.0.0.1", base)).unwrap();
+        let state = one_node_state(base);
+        let mut mgr = mgr_with_sleeping_proc(dir.clone());
+        mgr.config_hashes.insert("n1".into(), 2);
+        mgr.spawned_hashes.insert("n1".into(), 1);
+        let pid = mgr.yamabiko[0].pid();
+        let h = serve_hot(&dir, 200, "saved 10 bytes: in effect",
+            Some("{\"settings\":{\"problem\":\"\",\"restart\":[]}}"));
+        mgr.sync_yamabiko(&state).unwrap();
+        let _ = h.join();
+        // Config applied despite the wake-bind failure, which stays
+        // visible in last_error.
+        assert_eq!(mgr.spawned_hashes.get("n1"), Some(&2));
+        assert_eq!(mgr.yamabiko[0].pid(), pid);
+        assert!(mgr.yamabiko[0].last_error.as_deref()
+            .unwrap_or("").contains("唤醒监听"));
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_spawn_instant_exit_marks_sleeping() {
+        let dir = mgr_dir("sync-instant-exit");
+        let mut state = one_node_state(free_port());
+        state.settings.yamabiko_idle_sleep_mins = 0;
+        state.settings.yamabiko_bin =
+            write_script(&dir, "fake-yamabiko", "#!/bin/sh\necho bad config\nexit 1\n");
+        let mut mgr = CoreManager::new(dir.clone());
+        mgr.stopped = false;
+        mgr.yamabiko_ids = vec!["n1".into()];
+        mgr.yamabiko = vec![ManagedProcess::new("yamabiko:HK")];
+        mgr.config_hashes.insert("n1".into(), 5);
+        mgr.sync_yamabiko(&state).unwrap();
+        assert!(!mgr.yamabiko[0].running());
+        assert!(mgr.sleeping.contains("n1"));
+        assert!(!mgr.spawned_hashes.contains_key("n1"));
+        assert!(mgr.yamabiko[0].last_error.as_deref()
+            .unwrap_or("").contains("进程退出"));
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_tick_reconciles_diverged_running_node() {
+        let dir = mgr_dir("adaptive-diverged");
+        let base = free_port();
+        let mut state = one_node_state(base);
+        state.settings.adaptive_paths = false;
+        let mut mgr = mgr_with_sleeping_proc(dir.clone());
+        let wl = WakeListener::start("n1".into(), base, base + 1,
+                                     mgr.wake_cb.clone()).unwrap();
+        mgr.wake_listeners.insert("n1".into(), wl);
+        mgr.adaptive.insert("n1".into(), AdaptivePaths::new(4));
+        mgr.rendered_paths.insert("n1".into(), 4);
+        mgr.config_hashes.insert("n1".into(), 9);
+        mgr.spawned_hashes.insert("n1".into(), 1);
+        let pid = mgr.yamabiko[0].pid();
+        let h = serve_hot(&dir, 200, "saved 10 bytes: in effect",
+            Some("{\"settings\":{\"problem\":\"\",\"restart\":[]}}"));
+        mgr.adaptive_tick(&state, &HashMap::new());
+        let _ = h.join();
+        assert_eq!(mgr.spawned_hashes.get("n1"),
+                   mgr.config_hashes.get("n1"));
+        assert_eq!(mgr.yamabiko[0].pid(), pid);
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adaptive_restart_instant_exit_marks_sleeping() {
+        let dir = mgr_dir("adaptive-instant-exit");
+        let base = free_port();
+        let mut state = one_node_state(base);
+        state.settings.yamabiko_bin =
+            write_script(&dir, "fake-yamabiko", "#!/bin/sh\nexit 1\n");
+        let mut mgr = mgr_with_sleeping_proc(dir.clone());
+        let wl = WakeListener::start("n1".into(), base, base + 1,
+                                     mgr.wake_cb.clone()).unwrap();
+        mgr.wake_listeners.insert("n1".into(), wl);
+        let mut ad = AdaptivePaths::new(4);
+        ad.current = 1; // drifted from rendered 4 -> restart path
+        mgr.adaptive.insert("n1".into(), ad);
+        mgr.rendered_paths.insert("n1".into(), 4);
+        mgr.config_hashes.insert("n1".into(), 42);
+        mgr.spawned_hashes.insert("n1".into(), 42);
+        mgr.adaptive_tick(&state, &HashMap::new());
+        assert!(!mgr.yamabiko[0].running());
+        assert!(mgr.sleeping.contains("n1"));
+        assert!(!mgr.spawned_hashes.contains_key("n1"));
+        assert!(mgr.yamabiko[0].last_error.as_deref()
+            .unwrap_or("").contains("进程退出"));
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_reconciles_diverged_running_node() {
+        let dir = mgr_dir("ensure-diverged");
+        let base = free_port();
+        // Internal SOCKS port accepting, so ensure's ready-wait passes.
+        let _internal = TcpListener::bind(("127.0.0.1", base + 1)).unwrap();
+        let state = one_node_state(base);
+        let mut mgr = mgr_with_sleeping_proc(dir.clone());
+        mgr.config_hashes.insert("n1".into(), 9);
+        mgr.spawned_hashes.insert("n1".into(), 1);
+        let pid = mgr.yamabiko[0].pid();
+        let h = serve_hot(&dir, 200, "saved 10 bytes: in effect",
+            Some("{\"settings\":{\"problem\":\"\",\"restart\":[]}}"));
+        mgr.ensure_yamabiko(&state, "n1").unwrap();
+        let _ = h.join();
+        assert_eq!(mgr.spawned_hashes.get("n1"),
+                   mgr.config_hashes.get("n1"));
+        assert_eq!(mgr.yamabiko[0].pid(), pid);
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_running_renders_before_touching_processes() {
+        let dir = mgr_dir("restart-render");
+        // yamabiko path is a regular file: render must fail before
+        // any process is stopped.
+        std::fs::write(dir.join("yamabiko"), "not a dir").unwrap();
+        let mut state = one_node_state(free_port());
+        let mut mgr = mgr_with_sleeping_proc(dir.clone());
+        let pid = mgr.yamabiko[0].pid();
+        assert!(mgr.restart_running_yamabiko(&state, false).is_err());
+        assert!(mgr.yamabiko[0].running());
+        assert_eq!(mgr.yamabiko[0].pid(), pid);
+        // Renderable again: toml is written, then the restart happens.
+        std::fs::remove_file(dir.join("yamabiko")).unwrap();
+        state.settings.yamabiko_bin =
+            write_script(&dir, "fake-yamabiko", "#!/bin/sh\nexec sleep 30\n");
+        mgr.restart_running_yamabiko(&state, false).unwrap();
+        assert!(dir.join("yamabiko").join("n1.toml").exists());
+        assert!(mgr.yamabiko[0].running());
+        assert_ne!(mgr.yamabiko[0].pid(), pid);
+        mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_all_instant_exit_is_start_failure_with_backoff() {
+        let dir = mgr_dir("start-instant-exit");
+        let mut state = AppState::default();
+        state.settings.concord_bin = write_script(&dir, "fake-concord",
+            "#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\necho boom\nexit 1\n");
+        let mut mgr = CoreManager::new(dir.clone());
+        let err = mgr.start_all(&state).unwrap_err();
+        assert!(err.contains("立即退出"), "{err}");
+        // Retained for status, and the watchdog backs off.
+        assert!(mgr.last_start_error.as_deref()
+            .unwrap_or("").contains("立即退出"));
+        assert_eq!(mgr.start_failures, 1);
+        assert!(!mgr.start_retry_due());
+        assert!(mgr.status_json(&state)["lastStartError"].is_string());
+        // Deliberate stop clears the retained error.
+        mgr.stop_all();
+        assert!(mgr.last_start_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_desired_running_starts_down_concord() {
+        // SIGHUP to a nonexistent pid is an error, not silent success.
+        assert!(sighup(999_999).is_err());
+        let dir = mgr_dir("reload-start");
+        let mut state = AppState::default();
+        state.settings.auto_start_cores = false; // boot setting only
+        state.settings.concord_bin = write_script(&dir, "fake-concord",
+            "#!/bin/sh\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\nexec sleep 30\n");
+        let mut mgr = CoreManager::new(dir.clone());
+        mgr.stopped = false; // desired-running, Concord down
+        mgr.reload(&state).unwrap();
+        assert!(mgr.concord.running());
+        mgr.stop_all();
+        assert!(mgr.last_start_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_state_idle_refresh_and_total_cap() {
+        let timeouts = SpliceTimeouts {
+            drain_idle: Duration::from_millis(300),
+            drain_total: Duration::from_secs(1),
+            ..Default::default() };
+        let t = t0();
+        let mut drain = DrainState::default();
+        assert!(!drain.expired(t));
+        drain.begin(t, &timeouts);
+        assert!(drain.expired(t + Duration::from_millis(300)));
+        // Write-out at +200ms refreshes idle to +500ms.
+        drain.touch(t + Duration::from_millis(200), &timeouts);
+        assert!(!drain.expired(t + Duration::from_millis(400)));
+        assert!(drain.expired(t + Duration::from_millis(500)));
+        // Refresh near the cap is clamped to the total deadline.
+        drain.touch(t + Duration::from_millis(900), &timeouts);
+        assert!(!drain.expired(t + Duration::from_millis(999)));
+        assert!(drain.expired(t + Duration::from_secs(1)));
+        // A second EOF does not extend the total cap.
+        drain.begin(t + Duration::from_secs(2), &timeouts);
+        assert!(drain.expired(t + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn splice_drain_idle_refresh_keeps_long_response() {
+        let timeouts = SpliceTimeouts {
+            drain_idle: Duration::from_millis(300),
+            drain_total: Duration::from_secs(5),
+            write_idle: Duration::from_secs(2),
+            write_total: Duration::from_secs(5) };
+        let (mut client, splice_c) = tcp_pair();
+        let (splice_u, mut upstream) = tcp_pair();
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let bytes = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            let _ = splice_timeouts(splice_c, splice_u, &last, &bytes,
+                                    &stop, timeouts);
+        });
+        client.write_all(b"request").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0u8; 7];
+        upstream.read_exact(&mut buf).unwrap();
+        // Response trickles for ~1s, well past the 300ms idle
+        // window; each write-out refreshes the drain.
+        let sender = std::thread::spawn(move || {
+            for _ in 0..10 {
+                if upstream.write_all(b"chunk").is_err() { break; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = upstream.shutdown(std::net::Shutdown::Write);
+        });
+        client.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"chunk".repeat(10));
+        let _ = sender.join();
+    }
+
+    #[test]
+    fn splice_silent_drain_expires_on_idle() {
+        let timeouts = SpliceTimeouts {
+            drain_idle: Duration::from_millis(300),
+            drain_total: Duration::from_secs(30),
+            write_idle: Duration::from_secs(2),
+            write_total: Duration::from_secs(5) };
+        let (mut client, splice_c) = tcp_pair();
+        let (splice_u, mut upstream) = tcp_pair();
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let bytes = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = splice_timeouts(splice_c, splice_u, &last, &bytes,
+                                    &stop, timeouts);
+            let _ = tx.send(());
+        });
+        client.write_all(b"request").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = [0u8; 7];
+        upstream.read_exact(&mut buf).unwrap();
+        // Upstream stays silent and open: idle expiry frees splice.
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("splice pinned by silent drain peer");
+        drop(upstream);
+        drop(client);
+    }
+
+    #[test]
+    fn splice_write_trickle_bounded_by_total() {
+        let (mut a, mut b) = tcp_pair();
+        // Fill both kernel buffers so writes actually block.
+        a.set_nonblocking(true).unwrap();
+        let chunk = vec![b'x'; 65536];
+        for _ in 0..1024 {
+            match a.write(&chunk) {
+                Ok(_) => {}
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        a.set_nonblocking(false).unwrap();
+        // Peer trickles: 1 KiB per 100ms, far too slow for 4 MiB.
+        // Stop flag: after the assertion the reader must not spend
+        // minutes draining the filled buffers at trickle rate.
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let reader_stop2 = reader_stop.clone();
+        b.set_read_timeout(Some(Duration::from_millis(200))).ok();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while !reader_stop2.load(Ordering::Relaxed) {
+                match b.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => {}
+                }
+            }
+        });
+        let timeouts = SpliceTimeouts {
+            write_idle: Duration::from_secs(5),
+            write_total: Duration::from_millis(600),
+            ..Default::default() };
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(Mutex::new(DrainState::default()));
+        let t = Instant::now();
+        let err = write_all_bounded(&mut a, &vec![b'y'; 4 * 1024 * 1024],
+                                    &last, &stop, &done, &drain, &timeouts)
+            .unwrap_err();
+        assert_eq!(err, CopyEnd::Error);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        reader_stop.store(true, Ordering::Relaxed);
+        drop(a);
+        let _ = reader.join();
     }
 }

@@ -493,14 +493,32 @@ fn menu(store: &Store) -> Result<(), String> {
                     Err(e) => println!("Concord controller ({ctrl}): 不可达 ({e})"),
                 }
                 for ep in tsurouter::concord::tsubasa_endpoints(&state) {
-                    match tsurouter::cores::http_get_json(
-                            &format!("127.0.0.1:{}", ep.control_port), "/status", None) {
-                        Ok(v) => println!("yamabiko {} (socks 127.0.0.1:{}): 控制面可达 active={} version={}",
+                    // Same 313 socket-first probe as the panel.
+                    let sock = store.dir.join("yamabiko")
+                        .join(format!("{}.sock", ep.node_id));
+                    match tsurouter::cores::probe_yamabiko_status(
+                            &sock, ep.control_port,
+                            std::time::Duration::from_millis(700)) {
+                        Ok(v) => println!("yamabiko {} (socks 127.0.0.1:{}): 运行中 active={} version={}",
                             ep.name, ep.socks_port,
                             v.get("active").and_then(|x| x.as_str()).unwrap_or("?"),
                             v.get("version").and_then(|x| x.as_str()).unwrap_or("?")),
-                        Err(e) => println!("yamabiko {} (socks 127.0.0.1:{}): 控制面不可达 ({e})",
-                            ep.name, ep.socks_port),
+                        Err(e) => {
+                            // Wake listener up but control down =
+                            // sleeping (traffic wakes it) or starting;
+                            // both down = core not running.
+                            let wake_up = std::net::TcpStream::connect_timeout(
+                                &std::net::SocketAddr::from(
+                                    ([127, 0, 0, 1], ep.socks_port)),
+                                std::time::Duration::from_millis(300)).is_ok();
+                            if wake_up {
+                                println!("yamabiko {} (socks 127.0.0.1:{}): 睡眠中或启动中（有流量自动唤醒）",
+                                    ep.name, ep.socks_port);
+                            } else {
+                                println!("yamabiko {} (socks 127.0.0.1:{}): 未运行（控制面不可达: {e}）",
+                                    ep.name, ep.socks_port);
+                            }
+                        }
                     }
                 }
             }

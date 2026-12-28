@@ -257,6 +257,76 @@ fn download(url: &str, dest: &Path, max_bytes: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Installed version identity: `--version` token plus, when the
+/// token lacks a +build suffix (Concord prints "0.1.1" for tag
+/// v0.1.1+3), the build recovered from a panel-installed versioned
+/// filename (bin/concord-0.1.1_3 -> 0.1.1+3). Without this, +3 and
+/// +4 are indistinguishable and a build-only upgrade reads as
+/// already-latest forever. External binaries (no versioned name)
+/// keep the bare token.
+pub fn installed_identity(token: Option<String>, bin: &str) -> Option<String> {
+    let token = token?;
+    if token.contains('+') { return Some(token); }
+    let base = bin.rsplit('/').next().unwrap_or(bin);
+    // <id>-<version>[_<build>] where version == token
+    if let Some(rest) = base.split_once('-').map(|(_, r)| r) {
+        if let Some(build) = rest.strip_prefix(&format!("{token}_")) {
+            if !build.is_empty() && build.chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("{token}+{build}"));
+            }
+        }
+    }
+    Some(token)
+}
+
+/// Is the installed identity the wanted tag? Exact when both carry
+/// a build; a build-less identity against a +build tag is NOT
+/// current (unknown build must not claim latest) unless the
+/// filename identity above recovered the build.
+pub fn identity_is_current(installed: &str, tag: &str) -> bool {
+    let have = installed.trim_start_matches('v');
+    let want = tag.trim_start_matches('v');
+    if have == want { return true; }
+    if want.contains('+') && !have.contains('+') { return false; }
+    version_matches(have, want)
+}
+
+/// Does a probed binary's identity exactly match the target tag,
+/// build included? The identity combines the `--version` token
+/// with the build recovered from the versioned filename it will
+/// live under (`path_for_identity`), so a token carrying a
+/// different build, or a base that differs at all, never matches —
+/// unlike a base-only comparison, which would happily reuse /
+/// install a +3 binary under a +4 name when the token prints the
+/// build. A missing/unparseable token never matches.
+pub fn identity_matches_tag(token: Option<String>, path_for_identity: &str,
+                            tag: &str) -> bool {
+    installed_identity(token, path_for_identity)
+        .map(|id| identity_is_current(&id, tag))
+        .unwrap_or(false)
+}
+
+/// Reuse an already-downloaded dest only when it is a regular
+/// file whose identity exactly matches the tag. Anything else at
+/// dest — wrong version/build, unparseable, symlink, directory —
+/// is deleted so the caller re-downloads instead of pointing the
+/// settings at a binary that is not what its name claims (a
+/// symlinked dest would otherwise be returned as "installed" and
+/// the settings switched onto whatever it points at).
+fn dest_reuse_ok(dest: &Path, tag: &str) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(dest) else { return false };
+    if md.file_type().is_file() {
+        let token = crate::cores::core_version(&dest.to_string_lossy())
+            .and_then(|l| version_token(&l));
+        if identity_matches_tag(token, &dest.to_string_lossy(), tag) {
+            return true;
+        }
+    }
+    let _ = std::fs::remove_file(dest)
+        .or_else(|_| std::fs::remove_dir(dest));
+    false
+}
+
 pub fn check_cores(concord_bin: &str, yamabiko_bin: &str) -> Value {
     let key = format!("{concord_bin}\n{yamabiko_bin}");
     if let Ok(cache) = CHECK_CACHE.lock() {
@@ -279,11 +349,13 @@ pub fn check_core(id: &str, bin: &str) -> Value {
         return json!({"id": id, "error": "未知内核"});
     };
     let raw = crate::cores::core_version(bin);
-    let installed = raw.as_deref().and_then(version_token);
+    let installed = installed_identity(
+        raw.as_deref().and_then(version_token), bin);
     match latest_tag(repo) {
         Ok(tag) => {
             let up = installed.as_deref()
-                .map(|v| !version_matches(v, &tag) && version_newer(&tag, v))
+                .map(|v| !identity_is_current(v, &tag)
+                    && version_newer(&tag, v))
                 .unwrap_or(true);
             json!({"id": id, "name": name, "installed": installed,
                    "installedRaw": raw, "latest": tag, "updateAvailable": up})
@@ -291,6 +363,20 @@ pub fn check_core(id: &str, bin: &str) -> Value {
         Err(e) => json!({"id": id, "name": name, "installed": installed,
                           "installedRaw": raw, "latest": null,
                           "updateAvailable": false, "error": e}),
+    }
+}
+
+/// Transaction-level update lock: held by the caller across
+/// download + settings switch + restart + rollback. Locking only the
+/// download let a second update interleave its switch/restart and
+/// then be overwritten by the first transaction's stale rollback.
+pub struct UpdateGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub fn try_acquire_update() -> Result<UpdateGuard, String> {
+    match UPDATE_LOCK.try_lock() {
+        Ok(g) => Ok(UpdateGuard(g)),
+        Err(std::sync::TryLockError::Poisoned(p)) => Ok(UpdateGuard(p.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) =>
+            Err("已有内核更新正在进行，请等它完成".into()),
     }
 }
 
@@ -306,20 +392,21 @@ pub enum Downloaded {
 pub fn download_core(id: &str, current_bin: &str, data_dir: &Path)
     -> Result<Downloaded, String>
 {
+    let _guard = try_acquire_update()?;
+    download_core_locked(id, current_bin, data_dir)
+}
+
+/// Caller must hold the transaction guard (try_acquire_update).
+pub fn download_core_locked(id: &str, current_bin: &str, data_dir: &Path)
+    -> Result<Downloaded, String>
+{
     let (_, repo) = core_spec(id).ok_or("未知内核")?;
-    // Recover from a poisoned lock (a panicked update thread) instead
-    // of refusing every future update until service restart.
-    let _guard = match UPDATE_LOCK.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) =>
-            return Err("已有内核更新正在进行，请等它完成".into()),
-    };
     let tag = latest_tag(repo)?;
-    let installed = crate::cores::core_version(current_bin)
-        .and_then(|l| version_token(&l));
+    let installed = installed_identity(
+        crate::cores::core_version(current_bin)
+            .and_then(|l| version_token(&l)), current_bin);
     if let Some(v) = &installed {
-        if version_matches(v, &tag) || !version_newer(&tag, v) {
+        if identity_is_current(v, &tag) || !version_newer(&tag, v) {
             return Ok(Downloaded::AlreadyCurrent(tag));
         }
     }
@@ -334,12 +421,8 @@ pub fn download_core(id: &str, current_bin: &str, data_dir: &Path)
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
             c } else { '_' }).collect();
     let dest = bin_dir.join(format!("{id}-{safe_tag}"));
-    if dest.exists() {
-        let got = crate::cores::core_version(&dest.to_string_lossy())
-            .and_then(|l| version_token(&l));
-        if got.as_deref().map(|v| version_matches(v, &tag)).unwrap_or(false) {
-            return Ok(Downloaded::Installed { tag, bin: dest });
-        }
+    if dest_reuse_ok(&dest, &tag) {
+        return Ok(Downloaded::Installed { tag, bin: dest });
     }
     let arch = std::env::consts::ARCH;
     let names = asset_names(repo, &tag)?;
@@ -412,12 +495,9 @@ pub fn download_core(id: &str, current_bin: &str, data_dir: &Path)
         // before it replaces anything.
         let got = crate::cores::core_version(&staged.to_string_lossy())
             .and_then(|l| version_token(&l));
-        match got {
-            Some(v) if version_matches(&v, &tag) => {}
-            other => {
-                return Err(format!("新二进制版本自检失败: 期望 {tag}，得到 {:?}",
-                    other));
-            }
+        if !identity_matches_tag(got.clone(), &dest.to_string_lossy(), &tag) {
+            return Err(format!("新二进制版本自检失败: 期望 {tag}，得到 {:?}",
+                got));
         }
         // A stray directory/symlink at dest would make rename fail
         // forever; clear anything that is not a regular file.
@@ -482,6 +562,85 @@ mod tests {
         assert!(version_matches("312.25", "v312.25"));
         assert!(!version_matches("312.25", "v313.34"));
         assert!(!version_matches("0.1.1+2", "v0.1.1+3"));
+    }
+    #[test]
+    fn build_identity_from_versioned_filename() {
+        // Concord prints 0.1.1 for both +3 and +4; the panel's
+        // versioned filename is the only build evidence.
+        assert_eq!(installed_identity(Some("0.1.1".into()),
+            "/var/lib/tsurouter/bin/concord-0.1.1_3").as_deref(),
+            Some("0.1.1+3"));
+        assert!(!identity_is_current("0.1.1+3", "v0.1.1+4"));
+        assert!(version_newer("v0.1.1+4", "0.1.1+3"));
+        assert!(identity_is_current("0.1.1+3", "v0.1.1+3"));
+        // Token with build wins; external path stays bare and a
+        // +build tag is not claimed current on unknown build.
+        assert_eq!(installed_identity(Some("0.1.1+2".into()),
+            "/x/bin/concord-0.1.1_3").as_deref(), Some("0.1.1+2"));
+        assert_eq!(installed_identity(Some("0.1.1".into()),
+            "/usr/lib/tsurouter/bin/concord").as_deref(), Some("0.1.1"));
+        assert!(!identity_is_current("0.1.1", "v0.1.1+4"));
+        assert!(identity_is_current("313.34", "v313.34"));
+        // Transaction lock excludes a second holder.
+        let _g = try_acquire_update().unwrap();
+        assert!(try_acquire_update().is_err());
+    }
+    #[test]
+    fn dest_reuse_and_staged_identity_exact() {
+        // Token build must match the tag build exactly: a +3
+        // binary staged for a +4 tag is rejected even though the
+        // base matches; build-less token + versioned dest name
+        // (Concord) matches; wrong base / no token never match.
+        let dest = "/data/bin/concord-0.1.1_4";
+        assert!(identity_matches_tag(Some("0.1.1".into()), dest, "v0.1.1+4"));
+        assert!(identity_matches_tag(Some("0.1.1+4".into()), dest, "v0.1.1+4"));
+        assert!(!identity_matches_tag(Some("0.1.1+3".into()), dest, "v0.1.1+4"));
+        assert!(!identity_matches_tag(Some("0.1.0".into()), dest, "v0.1.1+4"));
+        assert!(!identity_matches_tag(None, dest, "v0.1.1+4"));
+        assert!(identity_matches_tag(Some("313.34".into()),
+            "/data/bin/yamabiko-313.34", "v313.34"));
+        assert!(!identity_matches_tag(Some("312.25".into()),
+            "/data/bin/yamabiko-313.34", "v313.34"));
+
+        // dest_reuse_ok against real files: exact match reuses;
+        // mismatch / symlink is deleted so caller re-downloads.
+        let dir = std::env::temp_dir()
+            .join(format!("tsu-core-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = |path: &Path, line: &str| {
+            std::fs::write(path, format!("#!/bin/sh\necho {line}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path,
+                    std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let dest = dir.join("concord-0.1.1_4");
+        fake(&dest, "concord 0.1.1");
+        assert!(dest_reuse_ok(&dest, "v0.1.1+4"));
+        assert!(dest.exists());
+        // Same name, content reports the older build: not reused.
+        fake(&dest, "concord 0.1.1+3");
+        assert!(!dest_reuse_ok(&dest, "v0.1.1+4"));
+        assert!(!dest.exists(), "mismatched dest must be deleted");
+        // Wrong base version: not reused, deleted.
+        fake(&dest, "concord 0.1.0");
+        assert!(!dest_reuse_ok(&dest, "v0.1.1+4"));
+        assert!(!dest.exists());
+        // Symlink dest is never reused, even to a matching binary.
+        let real = dir.join("real");
+        fake(&real, "concord 0.1.1");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &dest).unwrap();
+        assert!(!dest_reuse_ok(&dest, "v0.1.1+4"));
+        assert!(std::fs::symlink_metadata(&dest).is_err(),
+            "symlink dest must be deleted");
+        assert!(real.exists());
+        // Missing dest: no reuse, nothing to delete.
+        assert!(!dest_reuse_ok(&dest, "v0.1.1+4"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn latest_tag_redirect_parse() {

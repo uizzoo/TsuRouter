@@ -166,6 +166,10 @@ fn anti_loop_context(state: &AppState) -> (String, Vec<FakeRange>) {
 /// family, and only a complete result earns the full 600s TTL.
 struct AntiLoopCacheEntry {
     ips: Vec<std::net::IpAddr>,
+    /// Both families answered authoritatively. A partial entry must
+    /// keep reporting the node as missing (one family's direct rule
+    /// may be absent) even while it is served from cache.
+    complete: bool,
     /// Explicit next-retry instant. (Backdating `now - 540s` broke on
     /// hosts up <540s: checked_sub failed and the entry looked fresh
     /// for a full 600s.)
@@ -214,10 +218,15 @@ fn merge_family_results(stale: &[std::net::IpAddr],
     (ips, complete)
 }
 
+/// (ips, complete): complete=false means one family failed outright
+/// (the other may still have answered, or stale addresses were
+/// merged in), so the caller must surface the node as missing a
+/// direct rule for the failed family instead of silently assuming
+/// the surviving family's rules are the whole set.
 fn resolve_host_ips(host: &str, exclude_iface: &str, fake_ranges: &[FakeRange])
-    -> Vec<std::net::IpAddr>
+    -> (Vec<std::net::IpAddr>, bool)
 {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() { return vec![ip]; }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() { return (vec![ip], true); }
     use std::sync::Mutex;
     static CACHE: Mutex<Option<std::collections::HashMap<String,
         AntiLoopCacheEntry>>> = Mutex::new(None);
@@ -236,7 +245,8 @@ fn resolve_host_ips(host: &str, exclude_iface: &str, fake_ranges: &[FakeRange])
         let cache = cache.get_or_insert_with(|| Default::default());
         if let Some(entry) = cache.get(&key) {
             if std::time::Instant::now() < entry.retry_at {
-                return entry.ips.clone(); // fresh, partial, or negative
+                // fresh, partial, or negative; partial stays partial
+                return (entry.ips.clone(), entry.complete);
             }
             stale = entry.ips.clone();
         }
@@ -269,7 +279,11 @@ fn resolve_host_ips(host: &str, exclude_iface: &str, fake_ranges: &[FakeRange])
             Err(_) => break,
         }
     }
-    let (ips, complete) = merge_family_results(&stale, a, aaaa);
+    let (mut ips, complete) = merge_family_results(&stale, a, aaaa);
+    // DNS answer rotation must not look like an address change:
+    // canonical order everywhere downstream (cache, rules, render).
+    ips.sort();
+    ips.dedup();
     if ips.is_empty() {
         eprintln!("tsurouter: 警告：tsubasa 服务器域名解析失败，防回环直连规则可能缺失（TUN 开启时流量可能自环），负缓存 {} 秒后重试",
             anti_loop_retry_delay(complete, true).as_secs());
@@ -277,8 +291,8 @@ fn resolve_host_ips(host: &str, exclude_iface: &str, fake_ranges: &[FakeRange])
     let retry_at = std::time::Instant::now()
         + anti_loop_retry_delay(complete, ips.is_empty());
     lock_cache().get_or_insert_with(|| Default::default())
-        .insert(key, AntiLoopCacheEntry { ips: ips.clone(), retry_at });
-    ips
+        .insert(key, AntiLoopCacheEntry { ips: ips.clone(), complete, retry_at });
+    (ips, complete)
 }
 
 /// One address family: device-bound UDP first (escapes TUN hijack),
@@ -616,21 +630,48 @@ fn dns_reply_matches(buf: &[u8], txid: u16, host: &str, qtype: u16) -> bool {
 /// (/32 and /128), prepended to the profile's rules at render time;
 /// the user's YAML file itself is not modified.
 pub fn anti_loop_rules(state: &AppState) -> Vec<String> {
+    anti_loop_status(state).0
+}
+
+/// (rules, node names whose anti-loop coverage is incomplete).
+/// Missing = the host resolved to nothing, or one address family
+/// failed while the other answered (that family's direct rule may
+/// be absent); the watchdog re-checks periodically and reloads when
+/// the rule set changes (DNS recovery, server IP change), and the
+/// panel surfaces missing names instead of silently looping
+/// traffic. Rules are sorted: DNS rotation of the same address set
+/// must compare equal, or every cache expiry would reload cores.
+pub fn anti_loop_status(state: &AppState) -> (Vec<String>, Vec<String>) {
     let (exclude_iface, fake_ranges) = anti_loop_context(state);
+    anti_loop_status_with(state, |host| {
+        resolve_host_ips(host, &exclude_iface, &fake_ranges)
+    })
+}
+
+fn anti_loop_status_with<F>(state: &AppState, mut resolve: F)
+    -> (Vec<String>, Vec<String>)
+where F: FnMut(&str) -> (Vec<std::net::IpAddr>, bool)
+{
     let mut rules: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     for node in state.tsubasa_nodes.iter().filter(|n| n.enabled) {
         let host = node.server.rsplit_once(':')
             .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
             .unwrap_or(&node.server);
-        for ip in resolve_host_ips(host, &exclude_iface, &fake_ranges) {
-            let rule = match ip {
+        let (ips, complete) = resolve(host);
+        if ips.is_empty() || !complete { missing.push(node.name.clone()); }
+        for ip in ips {
+            rules.push(match ip {
                 std::net::IpAddr::V4(v4) => format!("IP-CIDR,{v4}/32,DIRECT,no-resolve"),
                 std::net::IpAddr::V6(v6) => format!("IP-CIDR6,{v6}/128,DIRECT,no-resolve"),
-            };
-            if !rules.contains(&rule) { rules.push(rule); }
+            });
         }
     }
-    rules
+    rules.sort();
+    rules.dedup();
+    missing.sort();
+    missing.dedup();
+    (rules, missing)
 }
 
 pub fn effective_rules(state: &AppState) -> Vec<String> {
@@ -957,29 +998,91 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
 
 /// nftables + sysctl plan for LAN-gateway mode. Returned as text the installer /
 /// panel can show and apply; TsuRouter never applies it silently.
+/// Generated from the *effective* config: with a YAML profile active
+/// the profile's tun/dns/routing-mark are what Concord runs (read
+/// only, never rewritten); panel settings describe manual mode only.
 pub fn transparent_plan(state: &AppState) -> BTreeMap<String, String> {
     let s = &state.settings;
-    // Redirect to the configured DNS listen port, not a hardcoded 1053.
-    let dns_port = state.dns.listen.rsplit(':').next()
+    let mut notes: Vec<String> = Vec::new();
+    let (mut dev, mut mark, mut dns_enabled, mut dns_listen) = (
+        s.tun_device.clone(), s.routing_mark.to_string(),
+        state.dns.enable, state.dns.listen.clone());
+    if let Some(profile) = state.active_profile_id.as_ref()
+        .and_then(|id| state.profiles.iter().find(|p| &p.id == id)) {
+        notes.push(format!(
+            "当前激活 YAML 配置 {:?}：以下按 YAML 的 tun/dns/routing-mark 生成（只读，不改 YAML）",
+            profile.name));
+        match crate::profile::parse_profile_yaml(&profile.content) {
+            Ok(root) => {
+                if let Some(d) = root.get("tun").and_then(|t| t.get("device"))
+                    .and_then(|v| v.as_str()).filter(|d| !d.is_empty()) {
+                    dev = d.to_string();
+                } else {
+                    notes.push("YAML 未写 tun.device，计划暂用面板设备名，请以实际 TUN 名为准".into());
+                }
+                if root.get("tun").and_then(|t| t.get("enable"))
+                    .and_then(|v| v.as_bool()) == Some(false) {
+                    notes.push("YAML tun.enable=false：网关转发规则不会生效".into());
+                }
+                match root.get("dns") {
+                    Some(dns) => {
+                        dns_enabled = dns.get("enable")
+                            .and_then(|v| v.as_bool()).unwrap_or(false);
+                        if let Some(l) = dns.get("listen").and_then(|v| v.as_str()) {
+                            dns_listen = l.to_string();
+                        }
+                    }
+                    None => {
+                        dns_enabled = false;
+                        notes.push("YAML 无 dns 段：不生成 DNS 重定向".into());
+                    }
+                }
+                if let Some(m) = root.get("routing-mark") {
+                    mark = match m {
+                        Value::Number(n) => n.to_string(),
+                        Value::String(v) => v.clone(),
+                        _ => mark,
+                    };
+                }
+            }
+            Err(e) => notes.push(format!("YAML 解析失败（{e}），计划按面板设置生成，仅供参考")),
+        }
+    }
+    let dns_port = dns_listen.rsplit(':').next()
         .and_then(|p| p.trim().parse::<u16>().ok())
         .filter(|p| *p != 0).unwrap_or(1053);
-    // Empty lan_cidrs must not render the illegal `ip saddr { }`; omit
-    // the LAN-scoped rules entirely and say so in the plan text.
-    let lan_rules = if s.lan_cidrs.is_empty() {
-        "    # lan_cidrs 为空：已省略 LAN 转发/DNS 重定向规则，请先在面板填写局域网网段\n".to_string()
-    } else {
-        let lan = s.lan_cidrs.join(", ");
-        format!("    ip saddr {{ {lan} }} oifname \"{dev}\" accept\n", dev = s.tun_device)
-    };
-    let dns_rules = if s.lan_cidrs.is_empty() {
-        String::new()
-    } else {
-        let lan = s.lan_cidrs.join(", ");
-        format!("    ip saddr {{ {lan} }} udp dport 53 redirect to :{dns_port}\n    ip saddr {{ {lan} }} tcp dport 53 redirect to :{dns_port}\n")
-    };
+    // Split LAN CIDRs by family: nftables `ip saddr` rejects IPv6
+    // addresses (whole table fails to load), `ip6 saddr` likewise.
+    let (mut lan4, mut lan6): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    for c in &s.lan_cidrs {
+        if c.contains(':') { lan6.push(c); } else { lan4.push(c); }
+    }
+    let mut lan_rules = String::new();
+    let mut dns_rules = String::new();
+    if s.lan_cidrs.is_empty() {
+        // Empty lan_cidrs must not render the illegal `ip saddr { }`.
+        lan_rules.push_str(
+            "    # lan_cidrs 为空：已省略 LAN 转发/DNS 重定向规则，请先在面板填写局域网网段\n");
+    }
+    for (fam, cidrs) in [("ip", &lan4), ("ip6", &lan6)] {
+        if cidrs.is_empty() { continue; }
+        let lan = cidrs.join(", ");
+        lan_rules.push_str(&format!(
+            "    {fam} saddr {{ {lan} }} oifname \"{dev}\" accept\n"));
+        if dns_enabled {
+            dns_rules.push_str(&format!(
+                "    {fam} saddr {{ {lan} }} udp dport 53 redirect to :{dns_port}\n    {fam} saddr {{ {lan} }} tcp dport 53 redirect to :{dns_port}\n"));
+        }
+    }
+    if !dns_enabled && !s.lan_cidrs.is_empty() {
+        dns_rules.push_str(
+            "    # DNS 未启用：已省略 LAN DNS 重定向（重定向到无人监听的端口会断 DNS）\n");
+    }
+    let note_text = if notes.is_empty() { String::new() }
+        else { format!("# {}\n", notes.join("\n# ")) };
     let mut m = BTreeMap::new();
-    m.insert("sysctl".into(), "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\nnet.ipv4.conf.all.rp_filter=2\n".into());
-    m.insert("nftables".into(), format!(r#"table inet tsurouter {{
+    m.insert("sysctl".into(), "net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\nnet.ipv6.conf.all.accept_ra=2\nnet.ipv6.conf.default.accept_ra=2\nnet.ipv4.conf.all.rp_filter=2\n".into());
+    m.insert("nftables".into(), format!(r#"{note_text}table inet tsurouter {{
   chain forward {{
     type filter hook forward priority 0; policy accept;
     ct state established,related accept
@@ -991,7 +1094,7 @@ pub fn transparent_plan(state: &AppState) -> BTreeMap<String, String> {
     # this rule is a belt-and-braces redirect to the local DNS listener.
 {dns_rules}  }}
 }}
-"#, dev = s.tun_device));
+"#));
     m.insert("anti-loop".into(), format!(
         "1) Single TUN: only Concord creates {dev}; yamabiko runs SOCKS-only.\n\
          2) tsubasa outbounds in Concord bind interface-name=lo to 127.0.0.1.\n\
@@ -999,8 +1102,7 @@ pub fn transparent_plan(state: &AppState) -> BTreeMap<String, String> {
          4) yamabiko's own UDP/TCP to the tsubasa server must leave via the physical NIC:\n   \
             add a host route / policy rule for each server IP via the LAN gateway if auto-detect picks the TUN.\n\
          5) DNS: TUN dns-hijack any:53 + fake-ip + respect-rules; LAN :53 redirected locally.\n\
-         6) IPv6: TUN carries v6 when enabled; otherwise block v6 forwarding to avoid leaks.",
-        dev = s.tun_device, mark = s.routing_mark));
+         6) IPv6: TUN carries v6 when enabled; otherwise block v6 forwarding to avoid leaks."));
     m.insert("pve-lxc".into(),
         "# Proxmox VE, unprivileged LXC (/etc/pve/lxc/<CTID>.conf on the host):\n\
          features: nesting=1\n\
@@ -1152,6 +1254,26 @@ mod tests {
         let plan = transparent_plan(&st);
         assert!(!plan["nftables"].contains("{ }"), "{}", plan["nftables"]);
         assert!(plan["nftables"].contains("lan_cidrs 为空"));
+        // DNS disabled: no redirect to a dead port.
+        st.settings.lan_cidrs = vec!["192.168.0.0/16".into(), "fd00::/8".into()];
+        st.dns.enable = false;
+        let plan = transparent_plan(&st);
+        assert!(!plan["nftables"].contains("redirect to :"), "{}", plan["nftables"]);
+        assert!(plan["nftables"].contains("DNS 未启用"));
+        // IPv6 CIDR goes to ip6 saddr, never inside ip saddr.
+        assert!(plan["nftables"].contains("ip6 saddr { fd00::/8 }"), "{}", plan["nftables"]);
+        assert!(plan["nftables"].contains("ip saddr { 192.168.0.0/16 }"), "{}", plan["nftables"]);
+        // Profile active: YAML tun/dns win over panel settings.
+        st.dns.enable = true;
+        st.profiles.push(crate::model::ProfileFile {
+            id: "p1".into(), name: "yaml".into(),
+            content: "tun:\n  enable: true\n  device: mytun0\ndns:\n  enable: true\n  listen: 0.0.0.0:5354\nrouting-mark: 9999\n".into(),
+            ..Default::default() });
+        st.active_profile_id = Some("p1".into());
+        let plan = transparent_plan(&st);
+        assert!(plan["nftables"].contains("mytun0"), "{}", plan["nftables"]);
+        assert!(plan["nftables"].contains("redirect to :5354"), "{}", plan["nftables"]);
+        assert!(plan["anti-loop"].contains("routing-mark=9999"), "{}", plan["anti-loop"]);
     }
     #[test]
     fn dns_rcode_tc_and_fake_rejected() {
@@ -1228,6 +1350,42 @@ mod tests {
         assert_eq!(anti_loop_retry_delay(false, false), Duration::from_secs(60));
         assert_eq!(anti_loop_retry_delay(false, true), Duration::from_secs(20));
         assert_eq!(anti_loop_retry_delay(true, true), Duration::from_secs(30));
+    }
+    #[test]
+    fn anti_loop_rules_sorted_and_partial_family_is_missing() {
+        let mut st = AppState::default();
+        for (id, name, server) in [
+            ("a", "Partial", "partial.example:15300"),
+            ("b", "Full", "full.example:15300"),
+            ("c", "Empty", "empty.example:15300"),
+        ] {
+            st.tsubasa_nodes.push(crate::model::TsubasaNode {
+                id: id.into(), name: name.into(), server: server.into(),
+                password: "pw".into(), ..Default::default() });
+        }
+        // Same address set in rotated order must produce the same
+        // sorted rule list (no spurious reload on DNS rotation), and
+        // a one-family failure counts as missing even though the
+        // surviving family produced a rule.
+        let (rules, missing) = anti_loop_status_with(&st, |host| match host {
+            "partial.example" => (vec!["203.0.113.9".parse().unwrap()], false),
+            "full.example" => (vec!["2001:db8::2".parse().unwrap(),
+                                     "203.0.113.7".parse().unwrap(),
+                                     "203.0.113.7".parse().unwrap()], true),
+            _ => (Vec::new(), true),
+        });
+        assert_eq!(rules, vec![
+            "IP-CIDR,203.0.113.7/32,DIRECT,no-resolve".to_string(),
+            "IP-CIDR,203.0.113.9/32,DIRECT,no-resolve".to_string(),
+            "IP-CIDR6,2001:db8::2/128,DIRECT,no-resolve".to_string()]);
+        assert_eq!(missing, vec!["Empty".to_string(), "Partial".to_string()]);
+        let (rules2, _) = anti_loop_status_with(&st, |host| match host {
+            "partial.example" => (vec!["203.0.113.9".parse().unwrap()], false),
+            "full.example" => (vec!["203.0.113.7".parse().unwrap(),
+                                     "2001:db8::2".parse().unwrap()], true),
+            _ => (Vec::new(), true),
+        });
+        assert_eq!(rules, rules2);
     }
     #[test]
     fn physical_iface_mask_and_tun_exclusions() {

@@ -17,13 +17,21 @@ pub struct App {
     sessions: Mutex<HashMap<String, (String, Instant)>>, // token -> (role, expiry)
     login_fails: Mutex<HashMap<String, (u32, Instant)>>,
     traffic_prev: Mutex<Option<(u64, u64, Instant)>>,
+    /// Shared metrics snapshot: every WS client used to hit the
+    /// controller each second and share traffic_prev, so multiple
+    /// tabs distorted each other's rates.
+    metrics_cache: Mutex<Option<(Instant, Value)>>,
+    metrics_compute: Mutex<()>,
+    anti_loop_missing: Mutex<Vec<String>>,
 }
 impl App {
     pub fn new(store: Store) -> Arc<Self> {
         let dir = store.dir.clone();
         Arc::new(Self { store, cores: Mutex::new(CoreManager::new(dir)),
             sessions: Mutex::new(HashMap::new()), login_fails: Mutex::new(HashMap::new()),
-            traffic_prev: Mutex::new(None) })
+            traffic_prev: Mutex::new(None),
+            metrics_cache: Mutex::new(None), metrics_compute: Mutex::new(()),
+            anti_loop_missing: Mutex::new(Vec::new()) })
     }
     fn token_of(req: &Request) -> Option<String> {
         req.bearer.clone()
@@ -41,6 +49,19 @@ impl App {
         self.session_role(&Self::token_of(req)?)
     }
     fn metrics(&self) -> Value {
+        if let Some((at, v)) = &*self.metrics_cache.lock().unwrap() {
+            if at.elapsed() < Duration::from_millis(900) { return v.clone(); }
+        }
+        // Single-flight compute; waiters then read the fresh cache.
+        let _compute = self.metrics_compute.lock().unwrap();
+        if let Some((at, v)) = &*self.metrics_cache.lock().unwrap() {
+            if at.elapsed() < Duration::from_millis(900) { return v.clone(); }
+        }
+        let v = self.metrics_uncached();
+        *self.metrics_cache.lock().unwrap() = Some((Instant::now(), v.clone()));
+        v
+    }
+    fn metrics_uncached(&self) -> Value {
         let state = self.store.snapshot();
         let (ctrl, secret) = effective_controller(&state);
         let fetched = http_get_json(&ctrl, "/connections", secret.as_deref());
@@ -75,11 +96,41 @@ impl App {
             "uploadTotal": up_total, "downloadTotal": down_total,
             "connectionCount": conn_list.as_array().map(|a| a.len()).unwrap_or(0),
             "connections": conn_list, "cores": core_status,
+            "antiLoopMissing": self.anti_loop_missing.lock().unwrap().clone(),
         })
     }
     fn reload_cores(&self) -> Result<Value, String> {
+        // Snapshot inside the cores lock: two concurrent reloads
+        // must not let the older snapshot land last and roll the
+        // running config back.
+        let mut cores = self.cores.lock().unwrap();
         let state = self.store.snapshot();
-        self.cores.lock().unwrap().reload(&state)
+        cores.reload(&state)
+    }
+}
+
+/// Anti-loop reload bookkeeping. `pending_reload` is explicit: it
+/// is set by the first observation (desired-running cores get one
+/// unconditional reload, since the startup render may have missed
+/// DNS) and by any rule-set change, and cleared only by a
+/// successful reload — a failure therefore retries next cycle even
+/// when the rules have stopped changing.
+#[derive(Default)]
+struct AntiLoopTracker {
+    last: Option<Vec<String>>,
+    pending_reload: bool,
+}
+impl AntiLoopTracker {
+    /// Record the current rule set; returns whether a reload is owed.
+    fn observe(&mut self, rules: &[String]) -> bool {
+        if self.last.as_deref() != Some(rules) {
+            self.pending_reload = true;
+            self.last = Some(rules.to_vec());
+        }
+        self.pending_reload
+    }
+    fn reload_done(&mut self, success: bool) {
+        if success { self.pending_reload = false; }
     }
 }
 
@@ -177,12 +228,16 @@ pub fn serve(app: Arc<App>, addr: &str) -> Result<(), String> {
                 std::thread::sleep(Duration::from_secs(5));
                 tick += 1;
                 let state = app.store.snapshot();
-                if state.settings.auto_start_cores {
+                {
                     let mut cores = app.cores.lock().unwrap();
-                    // An explicit panel stop must stay stopped; only
-                    // crashed cores are resurrected.
-                    if !cores.is_stopped() && !cores.concord.running() {
-                        let _ = cores.start_all(&state);
+                    // Desired-running: explicit stop stays stopped;
+                    // crashed or failed-to-start cores retry with
+                    // backoff (start_retry_due), regardless of
+                    // auto_start (that only gates the first start).
+                    if cores.start_retry_due() && !cores.concord.running() {
+                        if let Err(e) = cores.start_all(&state) {
+                            eprintln!("[watchdog] core start failed, will retry: {e}");
+                        }
                     }
                 }
                 // Adaptive paths every 10s: per-node connections/bytes
@@ -214,6 +269,57 @@ pub fn serve(app: Arc<App>, addr: &str) -> Result<(), String> {
                     let mut cores = app.cores.lock().unwrap();
                     let state = app.store.snapshot();
                     cores.adaptive_tick(&state, &samples);
+                }
+            }
+        });
+    }
+    // Anti-loop refresh: DNS failure at first render (or a server
+    // IP change) used to leave missing direct rules forever; the
+    // negative cache expiring triggered nothing. Re-resolve every
+    // 30s (cache makes this cheap) and reload when the rule set
+    // changes. pending_reload is explicit state, not encoded by
+    // resetting `last`: a failed reload retries next cycle even if
+    // the rules stop changing, and the first cycle with cores
+    // desired-running reloads unconditionally (the initial render
+    // may have raced DNS before this thread ever ran).
+    {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let mut tracker = AntiLoopTracker::default();
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let state = app.store.snapshot();
+                let stopped = app.cores.lock().unwrap().is_stopped();
+                if !state.tsubasa_nodes.iter().any(|n| n.enabled) {
+                    *app.anti_loop_missing.lock().unwrap() = Vec::new();
+                    // No enabled node => rule set is empty without
+                    // resolving anything; a transition from non-empty
+                    // still owes a reload to drop the stale rules.
+                    if tracker.observe(&[]) && !stopped {
+                        tracker.reload_done(app.reload_cores().is_ok());
+                    }
+                    continue;
+                }
+                if stopped {
+                    // Explicit stop: do not burn DNS queries (or
+                    // report missing rules) for cores that are not
+                    // running. pending/last are preserved, so the
+                    // first desired-running cycle still reloads.
+                    *app.anti_loop_missing.lock().unwrap() = Vec::new();
+                    continue;
+                }
+                let (rules, missing) =
+                    crate::concord::anti_loop_status(&state);
+                *app.anti_loop_missing.lock().unwrap() = missing;
+                if tracker.observe(&rules) {
+                    eprintln!("[anti-loop] reloading cores (server addresses changed or pending)");
+                    match app.reload_cores() {
+                        Ok(_) => tracker.reload_done(true),
+                        Err(e) => {
+                            eprintln!("[anti-loop] reload failed, will retry: {e}");
+                            tracker.reload_done(false);
+                        }
+                    }
                 }
             }
         });
@@ -665,17 +771,136 @@ fn normalize_groups(groups: &mut Vec<String>) {
     groups.truncate(64);
 }
 
+/// Replace a rule's outbound target segment (depth-aware, keeps
+/// no-resolve/src params). Returns None when target != old.
+fn rename_rule_target(rule: &str, old: &str, new: &str) -> Option<String> {
+    let mut fields: Vec<&str> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in rule.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => { fields.push(&rule[start..i]); start = i + 1; }
+            _ => {}
+        }
+    }
+    fields.push(&rule[start..]);
+    if fields.len() < 2 { return None; }
+    let mut idx = fields.len() - 1;
+    while idx > 1 && ["no-resolve", "src"].contains(&fields[idx].trim()) {
+        idx -= 1;
+    }
+    if fields[idx].trim() != old { return None; }
+    let mut out: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+    out[idx] = new.to_string();
+    Some(out.join(","))
+}
+fn rule_targets(rule: &str, name: &str) -> bool {
+    rename_rule_target(rule, name, name).is_some()
+}
+/// How many outbounds (tsubasa + proxy + groups) carry `name`.
+/// Manual mode enforces uniqueness, but profile mode exempts the
+/// dormant manual section, so duplicates can exist there and a
+/// name reference is then ambiguous.
+fn outbound_name_count(s: &AppState, name: &str) -> usize {
+    s.tsubasa_nodes.iter().filter(|n| n.name == name).count()
+        + s.proxy_nodes.iter().filter(|n| n.name == name).count()
+        + s.groups.iter().filter(|g| g.name == name).count()
+}
+/// Sync name references after an entity was renamed old -> new.
+/// Uniqueness check first: if another outbound still carries `old`
+/// (profile-mode duplicate), the references may belong to it and
+/// must not be stolen; if `new` collides with another outbound,
+/// moving references there would be equally ambiguous.
 fn rename_member(s: &mut AppState, old: &str, new: &str) {
     if old == new { return; }
+    if outbound_name_count(s, old) > 0 || outbound_name_count(s, new) > 1 {
+        return;
+    }
     for g in &mut s.groups {
         for m in &mut g.members { if m == old { *m = new.to_string(); } }
         if g.selected.as_deref() == Some(old) { g.selected = Some(new.to_string()); }
     }
+    // Rule targets are name references too; leaving them dangling
+    // made the whole rename fail validation (or silently dangle
+    // while a profile/provider exempted the check).
+    for r in &mut s.rules {
+        if let Some(nr) = rename_rule_target(r, old, new) { *r = nr; }
+    }
 }
-fn remove_member(s: &mut AppState, name: &str) {
+fn remove_member_refs(s: &mut AppState, name: &str) {
     for g in &mut s.groups {
         g.members.retain(|m| m != name);
         if g.selected.as_deref() == Some(name) { g.selected = None; }
+    }
+    // Explicit delete cascades to rules targeting the deleted
+    // outbound; otherwise validation rejects the delete outright.
+    s.rules.retain(|r| !rule_targets(r, name));
+}
+/// Remove references to a name whose entity is about to be deleted
+/// (call before deleting it, so the count includes it). With a
+/// profile-mode duplicate still carrying the name, references stay
+/// for the survivor instead of being deleted with this entity.
+fn remove_member(s: &mut AppState, name: &str) {
+    if outbound_name_count(s, name) > 1 { return; }
+    remove_member_refs(s, name);
+}
+/// Remove references for a batch of vanishing entities (one entry
+/// per entity, duplicates included), transferring references to a
+/// same-named incoming entity: when a subscription node is
+/// replaced by a new node with the same display name (server
+/// changed), group membership / selected / rule targets must
+/// follow the name to the replacement, not be deleted. References
+/// are removed only when the name leaves the namespace entirely —
+/// no remaining outbound and no incoming entity carries it.
+fn remove_vanished_members(s: &mut AppState, vanished: &[String],
+                           incoming_names: &std::collections::HashSet<String>)
+{
+    let mut done = std::collections::HashSet::new();
+    for name in vanished {
+        if !done.insert(name.clone()) { continue; }
+        if incoming_names.contains(name) { continue; } // transfer
+        let vanishing = vanished.iter().filter(|n| *n == name).count();
+        if outbound_name_count(s, name) > vanishing { continue; }
+        remove_member_refs(s, name);
+    }
+}
+/// Tsubasa subscription refresh, in place: surviving nodes keep
+/// id/name/enabled/inject_groups/advanced; vanished nodes are
+/// removed, with same-named replacements inheriting references.
+fn refresh_subscription_nodes(s: &mut AppState, sub_id: &str,
+                              nodes: Vec<TsubasaNode>) {
+    let incoming_keys: std::collections::HashSet<String> =
+        nodes.iter().map(|n| n.dedupe_key()).collect();
+    let incoming_names: std::collections::HashSet<String> =
+        nodes.iter().map(|n| n.name.clone()).collect();
+    let saved: std::collections::HashMap<String,
+        (String, String, bool, Vec<String>, TsubasaAdvanced)> =
+        s.tsubasa_nodes.iter().filter(|n| n.source == sub_id)
+            .map(|n| (n.dedupe_key(), (n.id.clone(), n.name.clone(),
+                n.enabled, n.inject_groups.clone(), n.advanced.clone())))
+            .collect();
+    let vanished: Vec<String> = s.tsubasa_nodes.iter()
+        .filter(|n| n.source == sub_id
+            && !incoming_keys.contains(&n.dedupe_key()))
+        .map(|n| n.name.clone()).collect();
+    // Before retaining: counts still include the vanishing nodes.
+    remove_vanished_members(s, &vanished, &incoming_names);
+    s.tsubasa_nodes.retain(|n| n.source != sub_id
+        || incoming_keys.contains(&n.dedupe_key()));
+    import_tsubasa_nodes(s, nodes, sub_id);
+    for n in s.tsubasa_nodes.iter_mut().filter(|n| n.source == sub_id) {
+        if let Some((id, name, enabled, inject, adv)) =
+            saved.get(&n.dedupe_key()) {
+            n.id = id.clone(); n.name = name.clone();
+            n.enabled = *enabled;
+            n.inject_groups = inject.clone();
+            n.advanced = adv.clone();
+        }
+    }
+    if let Some(slot) = s.subscriptions.iter_mut().find(|x| x.id == sub_id) {
+        slot.last_updated_unix = Some(now_unix()); slot.last_error = None;
     }
 }
 
@@ -820,20 +1045,33 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
         }
         ("GET", ["metrics"]) => Ok(app.metrics()),
         ("GET", ["cores", "status"]) => Ok(app.cores.lock().unwrap().status_json(state)),
-        ("GET", ["cores", "check"]) => Ok(crate::core_update::check_cores(
-            &state.settings.concord_bin, &state.settings.yamabiko_bin)),
+        ("GET", ["cores", "check"]) => {
+            // Hits GitHub; viewer has no update action, don't let a
+            // read-only account trigger outbound checks.
+            if !is_admin { return Err(forbidden("只读账号不能检查内核更新")); }
+            Ok(crate::core_update::check_cores(
+                &state.settings.concord_bin, &state.settings.yamabiko_bin))
+        }
         ("POST", ["cores", "update", id]) => {
             let id = *id;
             if crate::core_update::core_spec(id).is_none() {
                 return Err(not_found("unknown core"));
             }
-            let old_bin = if id == "concord" { state.settings.concord_bin.clone() }
-                else { state.settings.yamabiko_bin.clone() };
+            // Transaction lock across download + switch + restart +
+            // rollback; a second update cannot interleave and then
+            // be overwritten by this one's stale rollback.
+            let _update_guard = crate::core_update::try_acquire_update()
+                .map_err(|e| (409, e))?;
+            // Fresh snapshot inside the lock: the request's state may
+            // predate another writer's bin switch.
+            let fresh = app.store.snapshot();
+            let old_bin = if id == "concord" { fresh.settings.concord_bin.clone() }
+                else { fresh.settings.yamabiko_bin.clone() };
             let data_dir = app.cores.lock().unwrap().dir.clone();
             // Download/verify without holding the cores lock (minutes on a
             // slow line); the running core is untouched until the switch.
-            let downloaded = crate::core_update::download_core(id, &old_bin, &data_dir)
-                .map_err(|e| (502, e))?;
+            let downloaded = crate::core_update::download_core_locked(
+                id, &old_bin, &data_dir).map_err(|e| (502, e))?;
             let (tag, new_bin) = match downloaded {
                 crate::core_update::Downloaded::AlreadyCurrent(tag) =>
                     return Ok(json!({"ok": true, "core": id, "version": tag,
@@ -864,21 +1102,41 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
                 Ok(()) => Ok(json!({"ok": true, "core": id, "version": tag,
                                     "bin": new_bin})),
                 Err(e) => {
+                    // Report rollback truthfully: setting write-back,
+                    // old-core restart, and the resulting effective
+                    // bin are each checked; any failure is named
+                    // instead of a blanket "已回滚旧版".
                     let rolled = app.store.update(|s| {
                         if id == "concord" { s.settings.concord_bin = old_bin.clone(); }
                         else { s.settings.yamabiko_bin = old_bin.clone(); }
                         Ok(())
-                    }).unwrap_or_else(|_| new_state.clone());
-                    let mut cores = app.cores.lock().unwrap();
-                    cores.clear_version_cache();
-                    if !cores.is_stopped() {
-                        if id == "concord" {
-                            let _ = cores.restart_concord(&rolled);
+                    });
+                    let (rolled_state, setting_err) = match rolled {
+                        Ok(st) => (st, None),
+                        Err(se) => (app.store.snapshot(), Some(se)),
+                    };
+                    let restart_err = {
+                        let mut cores = app.cores.lock().unwrap();
+                        cores.clear_version_cache();
+                        if cores.is_stopped() { None }
+                        else if id == "concord" {
+                            cores.restart_concord(&rolled_state).err()
                         } else {
-                            let _ = cores.restart_running_yamabiko(&rolled, true);
+                            cores.restart_running_yamabiko(&rolled_state, true).err()
                         }
+                    };
+                    let effective = if id == "concord" {
+                        rolled_state.settings.concord_bin.clone()
+                    } else { rolled_state.settings.yamabiko_bin.clone() };
+                    if setting_err.is_none() && restart_err.is_none()
+                        && effective == old_bin {
+                        Err((502, format!("新内核重启失败，已回滚旧版: {e}")))
+                    } else {
+                        Err((502, format!(
+                            "新内核重启失败且回滚未完全成功: {e}；设置回滚: {}；旧版重启: {}；当前生效 bin: {effective}",
+                            setting_err.as_deref().unwrap_or("成功"),
+                            restart_err.as_deref().unwrap_or("成功"))))
                     }
-                    Err((502, format!("新内核重启失败，已回滚旧版: {e}")))
                 }
             }
         }
@@ -911,8 +1169,13 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
         ("GET", ["connections"]) =>
             http_get_json(&ctrl, "/connections", secret_opt.as_deref()).map_err(|e| (502, e)),
         ("DELETE", ["connections", id]) => {
-            http_request(&ctrl, "DELETE", &format!("/connections/{id}"), secret_opt.as_deref(), None)
-                .map(|_| json!({"ok": true})).map_err(|e| (502, e))
+            // http_request is Ok on any HTTP response; a controller
+            // rejection (bad secret, unknown id) must not read as ok.
+            match http_status_error(http_request(&ctrl, "DELETE",
+                &format!("/connections/{id}"), secret_opt.as_deref(), None)) {
+                Some(e) => Err((502, format!("断开连接失败: {e}"))),
+                None => Ok(json!({"ok": true})),
+            }
         }
         ("GET", ["proxies"]) =>
             http_get_json(&ctrl, "/proxies", secret_opt.as_deref()).map_err(|e| (502, e)),
@@ -987,6 +1250,12 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
                 // password that happens to equal the display mask
                 // "••••••••" remains settable.
                 if node.password.is_empty() { node.password = slot.password.clone(); }
+                // Same combination validation as POST/link parse;
+                // PUT previously saved look-without-sni etc. and
+                // only failed at yamabiko spawn.
+                if !node.server.is_empty() {
+                    crate::tsubasa::validate_tsubasa_node(&node)?;
+                }
                 let old_name = slot.name.clone();
                 node.id = id.to_string(); *slot = node;
                 rename_member(s, &old_name, &s.tsubasa_nodes.iter()
@@ -1063,12 +1332,47 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             app.store.update(|s| {
                 let slot = s.subscriptions.iter_mut().find(|n| n.id == *id)
                     .ok_or_else(|| "订阅不存在".to_string())?;
-                sub.id = id.to_string(); *slot = sub; Ok(())
+                let old_name = slot.name.clone();
+                sub.id = id.to_string(); *slot = sub;
+                let new_name = s.subscriptions.iter()
+                    .find(|n| n.id == *id).unwrap().name.clone();
+                // Provider references are name-keyed: sync only when
+                // the old name was unique (no other subscription
+                // still carries it) and the new name is unambiguous.
+                // Profile mode can hold duplicate dormant names.
+                if old_name != new_name
+                    && s.subscriptions.iter().filter(|x| x.name == old_name).count() == 0
+                    && s.subscriptions.iter().filter(|x| x.name == new_name).count() == 1 {
+                    for g in &mut s.groups {
+                        for m in &mut g.members {
+                            if *m == format!("provider:{old_name}") {
+                                *m = format!("provider:{new_name}");
+                            }
+                        }
+                    }
+                }
+                Ok(())
             }).map_err(bad)?;
             Ok(with_reload(app, json!({"ok": true})))
         }
         ("DELETE", ["subscriptions", id]) => {
             app.store.update(|s| {
+                if let Some(sub) = s.subscriptions.iter().find(|n| n.id == *id) {
+                    // A same-named duplicate subscription (profile
+                    // mode) keeps the provider references.
+                    if s.subscriptions.iter().filter(|x| x.name == sub.name).count() == 1 {
+                        let provider = format!("provider:{}", sub.name);
+                        for g in &mut s.groups {
+                            g.members.retain(|m| m != &provider);
+                        }
+                    }
+                }
+                let removed: Vec<String> = s.tsubasa_nodes.iter()
+                    .filter(|n| n.source == *id).map(|n| n.name.clone()).collect();
+                // Before retaining, so duplicate-name accounting
+                // still includes the vanishing nodes.
+                remove_vanished_members(s, &removed,
+                    &std::collections::HashSet::new());
                 s.subscriptions.retain(|n| n.id != *id);
                 s.tsubasa_nodes.retain(|n| n.source != *id);
                 Ok(())
@@ -1083,33 +1387,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
                 let nodes = parse_tsubasa_subscription(&text).map_err(bad)?;
                 let count = nodes.len();
                 app.store.update(|s| {
-                    // Refresh in place: nodes that survive keep id, name,
-                    // enabled, inject_groups and panel-edited advanced
-                    // (import dedupes by server/password/...); only
-                    // vanished subscription nodes are removed.
-                    let incoming_keys: std::collections::HashSet<String> =
-                        nodes.iter().map(|n| n.dedupe_key()).collect();
-                    let saved: std::collections::HashMap<String,
-                        (String, String, bool, Vec<String>, TsubasaAdvanced)> =
-                        s.tsubasa_nodes.iter().filter(|n| n.source == sub.id)
-                            .map(|n| (n.dedupe_key(), (n.id.clone(), n.name.clone(),
-                                n.enabled, n.inject_groups.clone(), n.advanced.clone())))
-                            .collect();
-                    s.tsubasa_nodes.retain(|n| n.source != sub.id
-                        || incoming_keys.contains(&n.dedupe_key()));
-                    import_tsubasa_nodes(s, nodes, &sub.id);
-                    for n in s.tsubasa_nodes.iter_mut().filter(|n| n.source == sub.id) {
-                        if let Some((id, name, enabled, inject, adv)) =
-                            saved.get(&n.dedupe_key()) {
-                            n.id = id.clone(); n.name = name.clone();
-                            n.enabled = *enabled;
-                            n.inject_groups = inject.clone();
-                            n.advanced = adv.clone();
-                        }
-                    }
-                    if let Some(slot) = s.subscriptions.iter_mut().find(|x| x.id == sub.id) {
-                        slot.last_updated_unix = Some(now_unix()); slot.last_error = None;
-                    }
+                    refresh_subscription_nodes(s, &sub.id, nodes);
                     Ok(())
                 }).map_err(bad)?;
                 Ok(with_reload(app, json!({"ok": true, "nodes": count})))
@@ -1255,8 +1533,13 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
                 g.id = id.to_string(); *slot = g;
                 let new_name = s.groups.iter().find(|n| n.id == *id)
                     .unwrap().name.clone();
+                // Same uniqueness guard as rename_member: inject
+                // targets are name references too.
+                let sync_refs = old_name != new_name
+                    && outbound_name_count(s, &old_name) == 0
+                    && outbound_name_count(s, &new_name) == 1;
                 rename_member(s, &old_name, &new_name);
-                if old_name != new_name {
+                if sync_refs {
                     for n in &mut s.tsubasa_nodes {
                         for x in &mut n.inject_groups {
                             if *x == old_name { *x = new_name.clone(); }
@@ -1271,10 +1554,16 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             app.store.update(|s| {
                 if let Some(g) = s.groups.iter().find(|n| n.id == *id) {
                     let name = g.name.clone();
-                    s.groups.retain(|n| n.id != *id);
+                    // Before retaining (count includes this group);
+                    // a same-named duplicate keeps its references
+                    // and inject targets.
+                    let unique = outbound_name_count(s, &name) == 1;
                     remove_member(s, &name);
-                    for n in &mut s.tsubasa_nodes {
-                        n.inject_groups.retain(|x| x != &name);
+                    s.groups.retain(|n| n.id != *id);
+                    if unique {
+                        for n in &mut s.tsubasa_nodes {
+                            n.inject_groups.retain(|x| x != &name);
+                        }
                     }
                 }
                 Ok(())
@@ -1328,13 +1617,17 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             // Core bin paths are managed by the core updater, never by
             // the settings form: a page loaded before a core update
             // would otherwise write the old bin path back on save and
-            // silently downgrade the core on next restart.
-            settings.concord_bin = state.settings.concord_bin.clone();
-            settings.yamabiko_bin = state.settings.yamabiko_bin.clone();
+            // silently downgrade the core on next restart. They are
+            // preserved from the fresh state inside the update
+            // closure below (this request's snapshot may itself
+            // predate a core update that landed after it was taken).
             let threads_changed =
                 state.settings.yamabiko_threads != settings.yamabiko_threads;
-            let controller_changed =
-                state.settings.concord_controller != settings.concord_controller;
+            // With a profile active the effective controller is the
+            // YAML's own; the panel setting is dormant and changing
+            // it must not restart Concord.
+            let controller_changed = state.active_profile_id.is_none()
+                && state.settings.concord_controller != settings.concord_controller;
             // Adaptive-paths-only changes apply live (next watchdog tick);
             // no core restart except an actual paths switch itself.
             let mut normalized = settings.clone();
@@ -1348,8 +1641,15 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             normalized.adaptive_cooldown_secs = state.settings.adaptive_cooldown_secs;
             normalized.yamabiko_idle_sleep_mins = state.settings.yamabiko_idle_sleep_mins;
             normalized.yamabiko_threads = state.settings.yamabiko_threads;
+            normalized.concord_bin = state.settings.concord_bin.clone();
+            normalized.yamabiko_bin = state.settings.yamabiko_bin.clone();
             let adaptive_only = normalized == state.settings;
-            app.store.update(|s| { s.settings = settings; Ok(()) }).map_err(bad)?;
+            app.store.update(|s| {
+                settings.concord_bin = s.settings.concord_bin.clone();
+                settings.yamabiko_bin = s.settings.yamabiko_bin.clone();
+                s.settings = settings;
+                Ok(())
+            }).map_err(bad)?;
             // Settings are saved; apply failures surface as reloadError
             // (see with_reload) instead of being swallowed.
             let mut apply_err: Option<String> = None;
@@ -1649,6 +1949,117 @@ mod tests {
         }).join();
         assert!(joined.is_err());
         assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rename_and_remove_sync_rule_targets() {
+        let mut st = AppState::default();
+        st.rules = vec![
+            "DOMAIN,example.com,OldName,no-resolve".into(),
+            "AND,((NETWORK,UDP),(DST-PORT,443)),OldName".into(),
+            "MATCH,PROXY".into()];
+        rename_member(&mut st, "OldName", "NewName");
+        assert_eq!(st.rules[0], "DOMAIN,example.com,NewName,no-resolve");
+        assert_eq!(st.rules[1], "AND,((NETWORK,UDP),(DST-PORT,443)),NewName");
+        assert_eq!(st.rules[2], "MATCH,PROXY");
+        remove_member(&mut st, "NewName");
+        assert_eq!(st.rules, vec!["MATCH,PROXY".to_string()]);
+    }
+
+    #[test]
+    fn anti_loop_tracker_pending_reload_retries() {
+        let mut t = AntiLoopTracker::default();
+        let rules = vec!["IP-CIDR,203.0.113.7/32,DIRECT,no-resolve".to_string()];
+        // First desired-running cycle reloads unconditionally.
+        assert!(t.observe(&rules));
+        // Failure keeps pending: same rules next cycle retry.
+        t.reload_done(false);
+        assert!(t.observe(&rules));
+        t.reload_done(true);
+        assert!(!t.observe(&rules));
+        // Change re-arms; success clears.
+        assert!(t.observe(&[]));
+        t.reload_done(true);
+        assert!(!t.observe(&[]));
+    }
+
+    #[test]
+    fn subscription_refresh_same_name_transfers_references() {
+        let mut st = AppState::default();
+        st.subscriptions.push(Subscription { id: "sub1".into(),
+            name: "airport".into(), kind: "tsubasa".into(),
+            url: "https://example.com/sub".into(), ..Default::default() });
+        for (id, name, server) in [("old", "HK", "old.example:15300"),
+                                   ("gone", "Gone", "gone.example:15300")] {
+            st.tsubasa_nodes.push(TsubasaNode { id: id.into(),
+                name: name.into(), server: server.into(),
+                password: "pw".into(), source: "sub1".into(),
+                ..Default::default() });
+        }
+        st.groups[0].members = vec!["HK".into(), "Gone".into(), "DIRECT".into()];
+        st.groups[0].selected = Some("HK".into());
+        st.rules = vec!["DOMAIN,example.com,HK".into(),
+                        "DOMAIN,example.org,Gone".into(), "MATCH,PROXY".into()];
+        // HK's server changed (new dedupe key, same display name);
+        // Gone vanished with no replacement.
+        let incoming = vec![TsubasaNode { id: "new".into(), name: "HK".into(),
+            server: "new.example:15300".into(), password: "pw2".into(),
+            ..Default::default() }];
+        refresh_subscription_nodes(&mut st, "sub1", incoming);
+        assert_eq!(st.tsubasa_nodes.len(), 1);
+        assert_eq!(st.tsubasa_nodes[0].server, "new.example:15300");
+        // References transferred to the same-named replacement...
+        assert_eq!(st.groups[0].members, vec!["HK".to_string(), "DIRECT".into()]);
+        assert_eq!(st.groups[0].selected.as_deref(), Some("HK"));
+        // ...while the truly vanished node's references are removed.
+        assert_eq!(st.rules, vec!["DOMAIN,example.com,HK".to_string(),
+                                  "MATCH,PROXY".into()]);
+        assert!(st.validate().is_ok(), "{:?}", st.validate());
+    }
+
+    #[test]
+    fn duplicate_name_references_not_synced() {
+        // Profile mode can hold duplicate dormant names; renaming or
+        // deleting one must not steal/delete the other's references.
+        let mut st = AppState::default();
+        for id in ["a", "b"] {
+            st.tsubasa_nodes.push(TsubasaNode { id: id.into(),
+                name: "Dup".into(), server: "h.example:15300".into(),
+                password: "pw".into(), ..Default::default() });
+        }
+        st.groups[0].members = vec!["Dup".into()];
+        st.rules = vec!["MATCH,Dup".into()];
+        remove_member(&mut st, "Dup"); // one duplicate is being deleted
+        assert_eq!(st.groups[0].members, vec!["Dup".to_string()]);
+        assert_eq!(st.rules, vec!["MATCH,Dup".to_string()]);
+        // Rename one Dup -> New (entity already renamed, as handlers do).
+        st.tsubasa_nodes[0].name = "New".into();
+        rename_member(&mut st, "Dup", "New");
+        assert_eq!(st.groups[0].members, vec!["Dup".to_string()]);
+        assert_eq!(st.rules, vec!["MATCH,Dup".to_string()]);
+    }
+
+    #[test]
+    fn settings_put_preserves_fresh_bins() {
+        let (app, dir) = test_app("settings-bins");
+        login_as(&app, "admin-tok", "admin");
+        app.store.update(|s| {
+            s.settings.concord_bin = "/new/concord".into();
+            s.settings.yamabiko_bin = "/new/yamabiko".into();
+            Ok(())
+        }).unwrap();
+        // A stale page submits the pre-update bin paths.
+        let mut body = serde_json::to_value(&app.store.snapshot().settings).unwrap();
+        body["concordBin"] = json!("/old/concord");
+        body["yamabikoBin"] = json!("/old/yamabiko");
+        let mut r = req("PUT", "/api/v1/settings", "192.168.1.9");
+        r.bearer = Some("admin-tok".into());
+        r.body = serde_json::to_vec(&body).unwrap();
+        assert_eq!(route(&app, &r).status, 200);
+        let st = app.store.snapshot();
+        assert_eq!(st.settings.concord_bin, "/new/concord");
+        assert_eq!(st.settings.yamabiko_bin, "/new/yamabiko");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -507,6 +507,11 @@ impl AppState {
                 if !enum_is(&n.look, &["", "quic", "tls"]) {
                     return Err(format!("节点 {} look 不支持: {}（应为空/quic/tls）", n.name, n.look));
                 }
+                // Combination rules (look/sni/transport/obfs/via):
+                // same check as link parse and panel PUT, so a saved
+                // enabled node is actually spawnable.
+                crate::tsubasa::validate_tsubasa_node(n)
+                    .map_err(|e| format!("节点 {} {e}", n.name))?;
             } else {
                 // Disabled draft: advanced values are not rendered
                 // either; they are checked again on enable. (Legacy
@@ -723,7 +728,7 @@ fn valid_cidr(s: &str) -> bool {
 }
 
 /// host:port with bracketed IPv6; host may be a domain or IP literal.
-fn valid_host_port(s: &str) -> bool {
+pub(crate) fn valid_host_port(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty() || s.contains(char::is_whitespace) || s.contains("://") {
         return false;
@@ -737,7 +742,7 @@ fn valid_host_port(s: &str) -> bool {
 /// Outbound target of a Clash rule, or None for shapes we do not judge.
 /// Fields are split at parenthesis depth 0 so AND,((...),(...)),TARGET
 /// works; trailing params (no-resolve/src) are skipped.
-fn rule_target(rule: &str) -> Option<&str> {
+pub(crate) fn rule_target(rule: &str) -> Option<&str> {
     let mut fields: Vec<&str> = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
@@ -870,7 +875,7 @@ mod tests {
             "profiles": [{"id": "p", "name": "x", "source": "URL",
                           "url": "Http://example.com/p.yaml"}],
             "tsubasaNodes": [{"id": "n", "name": "N", "server": "h.example:1",
-                              "password": "pw", "transport": "UDP", "look": "QUIC"}],
+                              "password": "pw", "transport": "UDP", "look": "QUIC", "sni": "www.bing.com"}],
         })).unwrap();
         assert_eq!(st.settings.mode, "rule");
         assert_eq!(st.settings.tun_stack, "mixed");

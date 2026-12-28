@@ -65,13 +65,6 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, String> {
     // official yamabiko understands faketcp/faketcp-auto, so keep official spellings
     // and only normalise the TsuXray "auto" at yamabiko-render time.
     if n.transport.is_empty() { n.transport = "udp".into(); }
-    match n.transport.as_str() {
-        "udp" | "tcp" | "faketcp" | "faketcp-auto" | "auto" => {}
-        other => return Err(format!("不支持的 transport: {other}")),
-    }
-    if !n.via.is_empty() && n.transport == "tcp" {
-        return Err("via 中继链承载数据报，不能与 transport=tcp 同时使用".into());
-    }
     // Some server scripts write obfs=quic for the QUIC look; official
     // spelling is look=quic&sni=<site>. Accept and translate.
     if n.obfs_prefix == "quic" || n.obfs_prefix == "tls-look" {
@@ -91,30 +84,58 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, String> {
             n.advanced.hop = None;
         }
     }
+    n.obfs = !n.obfs_prefix.is_empty() && n.obfs_prefix != "none";
+    validate_tsubasa_node(&n)?;
+    Ok(n)
+}
+
+/// Combination rules yamabiko enforces at spawn time (look needs
+/// sni, look x transport compatibility, look x obfs, via x tcp,
+/// obfs prefix, advanced ranges). Shared by link parsing, panel
+/// POST/PUT and AppState validation so an edit cannot save a node
+/// that only fails when yamabiko starts.
+pub fn validate_tsubasa_node(n: &TsubasaNode) -> Result<(), String> {
+    match n.transport.as_str() {
+        "udp" | "tcp" | "faketcp" | "faketcp-auto" | "auto" => {}
+        other => return Err(format!("不支持的 transport: {other}")),
+    }
+    if !n.via.is_empty() && n.transport == "tcp" {
+        return Err("via 中继链承载数据报，不能与 transport=tcp 同时使用".into());
+    }
     match n.obfs_prefix.as_str() {
         "" | "none" | "tls" => {}
         other => return Err(format!("不支持的 obfs: {other}")),
     }
-    n.obfs = !n.obfs_prefix.is_empty() && n.obfs_prefix != "none";
     match n.look.as_str() {
         "" => {}
         "quic" | "tls" => {
-            if n.sni.is_empty() { return Err(format!("look={} 需要 sni 伪装域名", n.look)); }
+            if n.sni.is_empty() {
+                return Err(format!("look={} 需要 sni 伪装域名", n.look));
+            }
             let ok = match n.look.as_str() {
-                "quic" => ["udp", "faketcp-auto", "auto"].contains(&n.transport.as_str()),
+                "quic" => ["udp", "faketcp-auto", "auto"]
+                    .contains(&n.transport.as_str()),
                 _ => ["tcp", "faketcp", "auto"].contains(&n.transport.as_str()),
             };
-            if !ok { return Err(format!("look={} 与 transport={} 不兼容", n.look, n.transport)); }
+            if !ok {
+                return Err(format!("look={} 与 transport={} 不兼容",
+                    n.look, n.transport));
+            }
             if n.obfs { return Err("look 与 obfs 互斥（look 替代混淆）".into()); }
         }
         other => return Err(format!("不支持的 look: {other}")),
     }
-    if let Some(p) = n.advanced.paths { if !(1..=8).contains(&p) { return Err("paths 必须在 1-8".into()); } }
-    if let Some(t) = n.advanced.fec_target { if !(t > 0.0 && t < 1.0) { return Err("fec.target 必须在 (0,1)".into()); } }
-    if let Some(k) = &n.advanced.keepalive { validate_keepalive(k)?; }
-    if let Some(g) = n.advanced.fec_gen { if !(1..=256).contains(&g) { return Err("fec.gen 必须在 1-256".into()); } }
-    if let Some(m) = n.advanced.fec_min { if m > 64 { return Err("fec.min 必须在 0-64（空/0=自适应）".into()); } }
-    Ok(n)
+    let a = &n.advanced;
+    if let Some(p) = a.paths { if !(1..=8).contains(&p) {
+        return Err("paths 必须在 1-8".into()); } }
+    if let Some(t) = a.fec_target { if !(t > 0.0 && t < 1.0) {
+        return Err("fec.target 必须在 (0,1)".into()); } }
+    if let Some(k) = &a.keepalive { validate_keepalive(k)?; }
+    if let Some(g) = a.fec_gen { if !(1..=256).contains(&g) {
+        return Err("fec.gen 必须在 1-256".into()); } }
+    if let Some(m) = a.fec_min { if m > 64 {
+        return Err("fec.min 必须在 0-64（空/0=自适应）".into()); } }
+    Ok(())
 }
 
 /// keepalive = idle server-probe interval written to yamabiko.toml
@@ -192,22 +213,59 @@ pub fn parse_tsubasa_subscription(body: &str) -> Result<Vec<TsubasaNode>, String
     Ok(out)
 }
 
-/// Import nodes with dedupe: same server/password/transport updates in place.
+/// Import nodes with dedupe: same server/password/transport updates
+/// in place, but only within the same source -- a subscription
+/// refresh must not overwrite a manually added node that happens to
+/// share server/password (or vice versa), silently changing its
+/// source, name and settings.
 pub fn import_tsubasa_nodes(state: &mut AppState, incoming: Vec<TsubasaNode>, source: &str) -> (usize, usize) {
+    // Every name that must not be reused, including disabled nodes:
+    // outbound_names() only lists enabled ones, so a disabled "HK"
+    // let an import take "HK" too and enabling both later produced
+    // duplicate outbounds.
+    fn taken_names(state: &AppState, exclude_id: Option<&str>) -> Vec<String> {
+        let mut v = state.outbound_names();
+        // outbound_names includes the excluded node's own name;
+        // drop one occurrence so keeping its current name is allowed
+        // while another node with the same name still blocks.
+        if let Some(id) = exclude_id {
+            if let Some(me) = state.tsubasa_nodes.iter().find(|n| n.id == id) {
+                if let Some(pos) = v.iter().position(|name| name == &me.name) {
+                    v.remove(pos);
+                }
+            }
+        }
+        for n in &state.tsubasa_nodes {
+            if Some(n.id.as_str()) != exclude_id { v.push(n.name.clone()); }
+        }
+        for n in &state.proxy_nodes { v.push(n.name.clone()); }
+        v
+    }
+    fn unique_name(state: &AppState, base: &str, exclude_id: Option<&str>) -> String {
+        let taken = taken_names(state, exclude_id);
+        let mut name = base.to_string(); let mut i = 2;
+        while taken.contains(&name) { name = format!("{base} ({i})"); i += 1; }
+        name
+    }
     let (mut added, mut updated) = (0, 0);
     for mut node in incoming {
         node.source = source.to_string();
-        if let Some(existing) = state.tsubasa_nodes.iter_mut().find(|n| n.dedupe_key() == node.dedupe_key()) {
-            let id = existing.id.clone();
+        let existing_id = state.tsubasa_nodes.iter()
+            .find(|n| n.source == source && n.dedupe_key() == node.dedupe_key())
+            .map(|n| n.id.clone());
+        if let Some(id) = existing_id {
+            // Renaming on update must not collide with another
+            // (possibly disabled) node either; own current name is
+            // excluded so an unchanged name stays unchanged.
+            node.name = unique_name(state, &node.name, Some(&id));
+            let existing = state.tsubasa_nodes.iter_mut()
+                .find(|n| n.id == id).expect("existing id just found");
             let inject = existing.inject_groups.clone();
             let enabled = existing.enabled;
             *existing = node; existing.id = id;
             existing.inject_groups = inject; existing.enabled = enabled; updated += 1;
         } else {
-            // Guarantee a unique display name in the unified namespace.
-            let base = node.name.clone(); let mut name = base.clone(); let mut i = 2;
-            while state.outbound_names().contains(&name) { name = format!("{base} ({i})"); i += 1; }
-            node.name = name;
+            node.name = unique_name(state, &node.name, None);
             state.tsubasa_nodes.push(node); added += 1;
         }
     }
@@ -435,5 +493,53 @@ mod tests {
         assert_eq!(ss.config["cipher"], "aes-256-gcm"); assert_eq!(ss.config["password"], "secret");
         let tr = parse_proxy_uri("trojan://pw@s.example:443?sni=s.example#T").unwrap();
         assert_eq!(tr.config["type"], "trojan");
+    }
+    #[test]
+    fn import_matches_only_same_source() {
+        let mut st = AppState::default();
+        let manual = parse_tsubasa_uri(
+            "tsubasa://pw@a.example:15300#HK").unwrap();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![manual], "manual"), (1, 0));
+        st.tsubasa_nodes[0].enabled = false;
+        // Same server/password from a subscription must not overwrite
+        // the manual node; it is added alongside, renamed to avoid
+        // the disabled manual node's name.
+        let sub = parse_tsubasa_uri(
+            "tsubasa://pw@a.example:15300#HK").unwrap();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![sub], "sub-1"), (1, 0));
+        assert_eq!(st.tsubasa_nodes.len(), 2);
+        assert_eq!(st.tsubasa_nodes[0].source, "manual");
+        assert_eq!(st.tsubasa_nodes[0].name, "HK");
+        assert!(!st.tsubasa_nodes[0].enabled);
+        assert_eq!(st.tsubasa_nodes[1].source, "sub-1");
+        assert_eq!(st.tsubasa_nodes[1].name, "HK (2)");
+        // Same source again: updates in place, name stays.
+        let sub2 = parse_tsubasa_uri(
+            "tsubasa://pw@a.example:15300#HK").unwrap();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![sub2], "sub-1"), (0, 1));
+        assert_eq!(st.tsubasa_nodes.len(), 2);
+        assert_eq!(st.tsubasa_nodes[1].name, "HK (2)");
+    }
+    #[test]
+    fn import_avoids_disabled_names() {
+        let mut st = AppState::default();
+        // Disabled tsubasa and proxy nodes still reserve their names.
+        let mut disabled = parse_tsubasa_uri(
+            "tsubasa://pw@a.example:15300#HK").unwrap();
+        disabled.enabled = false;
+        st.tsubasa_nodes.push(disabled);
+        st.proxy_nodes.push(ProxyNode { id: "px1".into(), name: "JP".into(),
+            kind: "ss".into(), config: JsonMap::new(), enabled: false,
+            source: "manual".into() });
+        let hk = parse_tsubasa_uri("tsubasa://pw@b.example:15300#HK").unwrap();
+        let jp = parse_tsubasa_uri("tsubasa://pw@c.example:15300#JP").unwrap();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![hk, jp], "manual"), (2, 0));
+        assert_eq!(st.tsubasa_nodes[1].name, "HK (2)");
+        assert_eq!(st.tsubasa_nodes[2].name, "JP (2)");
+        // Update-in-place rename also avoids a disabled node's name.
+        let renamed = parse_tsubasa_uri(
+            "tsubasa://pw@b.example:15300#JP").unwrap();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![renamed], "manual"), (0, 1));
+        assert_eq!(st.tsubasa_nodes[1].name, "JP (3)");
     }
 }
