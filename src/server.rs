@@ -1,4 +1,4 @@
-use crate::cores::{diagnostics, fetch_url, http_get_json, http_request, CoreManager, NodeSample};
+use crate::cores::{diagnostics, fetch_url, http_get_json, http_request, CoreManager};
 use crate::model::*;
 use crate::store::Store;
 use crate::tsubasa::*;
@@ -240,35 +240,14 @@ pub fn serve(app: Arc<App>, addr: &str) -> Result<(), String> {
                         }
                     }
                 }
-                // Adaptive paths every 10s: per-node connections/bytes
-                // from Concord /connections (chains carry the node name).
+                // Adaptive paths every 10s from the wake listeners'
+                // local byte counters: no Concord /connections fetch
+                // (connection count no longer decides tiers).
                 if tick % 2 == 0 && !app.cores.lock().unwrap().is_stopped()
                     && state.tsubasa_nodes.iter().any(|n| n.enabled) {
-                    let (ctrl, secret) = effective_controller(&state);
-                    let conns = http_get_json(&ctrl, "/connections", secret.as_deref())
-                        .unwrap_or(Value::Null);
-                    let mut samples: HashMap<String, NodeSample> = HashMap::new();
-                    if let Some(list) = conns.get("connections").and_then(|v| v.as_array()) {
-                        for c in list {
-                            let bytes = c.get("upload").and_then(|v| v.as_u64()).unwrap_or(0)
-                                + c.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if let Some(chains) = c.get("chains").and_then(|v| v.as_array()) {
-                                let mut seen = std::collections::HashSet::new();
-                                for name in chains.iter().filter_map(|v| v.as_str())
-                                    .filter(|n| seen.insert(*n)) {
-                                    if let Some(node) = state.tsubasa_nodes.iter()
-                                        .find(|n| n.name == name) {
-                                        let e = samples.entry(node.id.clone()).or_default();
-                                        e.connections += 1;
-                                        e.total_bytes += bytes;
-                                    }
-                                }
-                            }
-                        }
-                    }
                     let mut cores = app.cores.lock().unwrap();
                     let state = app.store.snapshot();
-                    cores.adaptive_tick(&state, &samples);
+                    cores.adaptive_tick(&state);
                 }
             }
         });
@@ -1614,6 +1593,11 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             if body.get("yamabikoThreads").is_none() {
                 settings.yamabiko_threads = state.settings.yamabiko_threads;
             }
+            // Same for the on-demand tier unit: an old cached page
+            // must not reset a saved value to the 512 default.
+            if body.get("adaptivePathKbps").is_none() {
+                settings.adaptive_path_kbps = state.settings.adaptive_path_kbps;
+            }
             // Core bin paths are managed by the core updater, never by
             // the settings form: a page loaded before a core update
             // would otherwise write the old bin path back on save and
@@ -1638,6 +1622,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             normalized.adaptive_busy_secs = state.settings.adaptive_busy_secs;
             normalized.adaptive_busy_kbps = state.settings.adaptive_busy_kbps;
             normalized.adaptive_busy_conns = state.settings.adaptive_busy_conns;
+            normalized.adaptive_path_kbps = state.settings.adaptive_path_kbps;
             normalized.adaptive_cooldown_secs = state.settings.adaptive_cooldown_secs;
             normalized.yamabiko_idle_sleep_mins = state.settings.yamabiko_idle_sleep_mins;
             normalized.yamabiko_threads = state.settings.yamabiko_threads;

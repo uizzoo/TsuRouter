@@ -368,12 +368,22 @@ pub fn inject_warnings(state: &AppState) -> Vec<String> {
             // misleading "group does not exist" warnings here.
             Err(_) => return Vec::new(),
         },
-        None => state.groups.iter().map(|g| g.name.clone()).collect(),
+        None => {
+            // Manual groups: same select-only auto injection. Empty
+            // group list synthesizes a PROXY select at render, so
+            // only warn when groups exist but none is select.
+            no_select_auto = !state.groups.is_empty()
+                && !state.groups.iter().any(|g| g.kind == "select")
+                && state.tsubasa_nodes.iter()
+                    .any(|n| n.enabled && n.inject_groups.is_empty());
+            state.groups.iter().map(|g| g.name.clone()).collect()
+        }
     };
     let mut warnings: Vec<String> = Vec::new();
     if no_select_auto {
-        warnings.push("配置文件没有 select 策略组，tsubasa 节点未自动注入\
-            （自动注入只进 select 组；可在节点或配置文件里指定注入组）".into());
+        warnings.push("没有 select 策略组，tsubasa 节点未自动注入\
+            （自动注入只进 select 组，避免测速组唤醒睡眠节点；\
+            可在节点里指定注入组）".into());
     }
     let mut check = |owner: &str, groups: &[String]| {
         for g in groups {

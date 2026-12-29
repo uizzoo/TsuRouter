@@ -50,6 +50,8 @@ fn sanitize_legacy_mode(state: &mut AppState, repair_manual: bool) {
     st.adaptive_busy_kbps = st.adaptive_busy_kbps.min(10_000_000);
     if st.adaptive_busy_conns == 0 { st.adaptive_busy_conns = 4; }
     st.adaptive_busy_conns = st.adaptive_busy_conns.min(1_000_000);
+    if st.adaptive_path_kbps == 0 { st.adaptive_path_kbps = 512; }
+    st.adaptive_path_kbps = st.adaptive_path_kbps.min(1_000_000);
     st.yamabiko_idle_sleep_mins = st.yamabiko_idle_sleep_mins.min(1440);
     // 0 = unlimited is a deliberate setting; only clamp above the cap.
     st.yamabiko_threads = st.yamabiko_threads.min(64);
@@ -376,7 +378,8 @@ fn collect_validation_errors(state: &AppState)
     if st.adaptive_idle_mins == 0 || st.adaptive_idle_mins > 1440
         || st.adaptive_busy_secs == 0 || st.adaptive_busy_secs > 3600
         || st.adaptive_cooldown_secs > 86400
-        || st.adaptive_busy_kbps == 0 || st.adaptive_busy_conns == 0 {
+        || st.adaptive_busy_kbps == 0 || st.adaptive_busy_conns == 0
+        || st.adaptive_path_kbps == 0 || st.adaptive_path_kbps > 1_000_000 {
         errs.insert("adaptive-params".into());
     }
     if st.yamabiko_idle_sleep_mins > 1440 { errs.insert("idle-sleep".into()); }

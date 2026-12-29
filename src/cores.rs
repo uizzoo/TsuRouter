@@ -143,66 +143,97 @@ impl ManagedProcess {
 }
 
 
-/// Adaptive paths state machine (per tsubasa node). yamabiko paths is a
-/// static config value, so switching means restarting that node's
-/// yamabiko; hysteresis + cooldown keep that rare:
-/// - downgrade to 1 only after 5 min of no connections and <32 KiB/s
-/// - upgrade back to configured only after 30 s of >=256 KiB/s or >=4 conns
-/// - at least 2 min between switches
+/// Adaptive paths state machine (per tsubasa node). Paths are
+/// allocated on demand by sustained byte rate only -- connection
+/// count is displayed but never raises the tier (many idle /
+/// background connections used to pull up extra paths at a mere
+/// 32 KiB/s). Switching hot-applies via the yamabiko control
+/// socket when available, so downgrade can be reasonably prompt;
+/// hysteresis (downgrade thresholds at 70% of upgrade) plus the
+/// idle timer and cooldown keep it from flapping.
 #[derive(Debug, Clone)]
 pub struct AdaptivePaths {
     pub configured: u8,
     pub current: u8,
+    pub target: u8,
     pub reason: String,
+    pub last_change_reason: String,
+    last_change_at: Option<Instant>,
     low_since: Option<Instant>,
     high_since: Option<Instant>,
     defer_since: Option<Instant>,
     last_switch: Option<Instant>,
     pub rate_bps: u64,
     pub connections: usize,
+    /// Kernel has no hot-apply (<=312 / no control socket): tier
+    /// switches are held at the current paths instead of restarting
+    /// yamabiko (which dropped live connections). Cleared when the
+    /// target again equals current or a hot-apply succeeds.
+    pub hot_unavailable: bool,
+    /// Backoff after yamabiko rejects a config (400): retrying the
+    /// same rendered config every tick would render+POST forever
+    /// (the busy<=idle drift path re-fires each tick).
+    pub rejected_until: Option<Instant>,
 }
 pub const ADAPTIVE_LOW_BPS: u64 = 32 * 1024;
 /// Panel-editable adaptive-paths parameters (persisted in settings).
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveCfg {
     pub idle_paths: u8,
-    pub busy_paths: u8, // resolved (0 in settings = node paths)
+    pub busy_paths: u8, // resolved cap (0 in settings = node paths)
     pub idle_secs: u64,
     pub busy_secs: u64,
-    pub busy_bps: u64,
-    pub busy_conns: usize,
+    /// On-demand tier unit: sustained rate above this may use a
+    /// 2nd path; higher tiers scale from it (see tier_threshold).
+    pub path_bps: u64,
     pub cooldown_secs: u64,
 }
 impl Default for AdaptiveCfg {
-    fn default() -> Self { Self { idle_paths: 1, busy_paths: 4, idle_secs: 300,
-        busy_secs: 30, busy_bps: 256 * 1024, busy_conns: 4, cooldown_secs: 120 } }
+    fn default() -> Self { Self { idle_paths: 1, busy_paths: 4, idle_secs: 120,
+        busy_secs: 15, path_bps: 512 * 1024, cooldown_secs: 30 } }
 }
-/// Graduated path target by connection/rate tiers relative to the
-/// busy thresholds. Fractions of configured paths: >=busy -> full,
-/// >=2/3 busy -> ceil(2/3), >=1/3 busy -> ceil(1/3), below -> idle.
-/// E.g. paths=6, busy_conns=15: 15+->6, 10-14->4, 5-9->2, <5->idle.
-/// Connection tiers only count with meaningful rate (>=32 KiB/s):
-/// persistent idle/probe conns alone target idle. Rate tiers use
-/// fractions of busy_bps; any meaningful rate floors at the 1/3 tier.
-pub fn desired_paths(cfg: &AdaptiveCfg, rate_bps: u64, connections: usize) -> u8 {
-    if rate_bps < ADAPTIVE_LOW_BPS { return cfg.idle_paths; }
-    let frac = |num: u32, den: u32| -> u8 {
-        ((cfg.busy_paths as u32 * num).div_ceil(den) as u8).max(cfg.idle_paths)
-    };
-    let conn_tier = if connections >= cfg.busy_conns { cfg.busy_paths }
-        else if connections * 3 >= cfg.busy_conns * 2 { frac(2, 3) }
-        else if connections * 3 >= cfg.busy_conns { frac(1, 3) }
-        else { cfg.idle_paths };
-    let rate_tier = if rate_bps >= cfg.busy_bps { cfg.busy_paths }
-        else if rate_bps * 3 >= cfg.busy_bps * 2 { frac(2, 3) }
-        else { frac(1, 3) };
-    conn_tier.max(rate_tier).min(cfg.busy_paths)
+/// Sustained rate needed to justify `paths` paths (paths >= 2),
+/// scaled from the tier unit. At the 512 KiB/s default:
+/// 2 -> 512 KiB/s, 3 -> 2 MiB/s, 4 -> 5 MiB/s, 5 -> 10 MiB/s,
+/// 6 -> 16, 7 -> 24, 8 -> 32 MiB/s. Daily chat/web stays on one
+/// path; only real downloads/video pull up more.
+fn tier_threshold(cfg: &AdaptiveCfg, paths: u8) -> u64 {
+    const MULT: [u64; 7] = [1, 4, 10, 20, 32, 48, 64];
+    let i = (paths.saturating_sub(2) as usize).min(MULT.len() - 1);
+    cfg.path_bps.max(1).saturating_mul(MULT[i])
+}
+/// On-demand path target from sustained rate alone. `current`
+/// applies hysteresis: dropping below the current tier requires
+/// falling under 70% of that tier's upgrade threshold, so a rate
+/// hovering at a boundary does not flap. Connection count never
+/// raises the target.
+pub fn desired_paths(cfg: &AdaptiveCfg, rate_bps: u64, current: u8) -> u8 {
+    let cap = cfg.busy_paths.max(cfg.idle_paths);
+    let mut raw = cfg.idle_paths;
+    while raw < cap && rate_bps > tier_threshold(cfg, raw + 1) {
+        raw += 1;
+    }
+    if raw < current && current > cfg.idle_paths
+        && rate_bps.saturating_mul(10)
+            >= tier_threshold(cfg, current).saturating_mul(7) {
+        return current.min(cap);
+    }
+    raw
 }
 impl AdaptivePaths {
     pub fn new(configured: u8) -> Self {
-        Self { configured, current: configured, reason: "配置值".into(),
+        Self { configured, current: configured, target: configured,
+            reason: "配置值".into(), last_change_reason: String::new(),
+            last_change_at: None,
             low_since: None, high_since: None, defer_since: None, last_switch: None,
-            rate_bps: 0, connections: 0 }
+            rate_bps: 0, connections: 0, hot_unavailable: false,
+            rejected_until: None }
+    }
+    /// Record a wake/sleep/switch event for the panel's
+    /// "最近变化" line, so the user can see what moved paths.
+    pub fn note_change(&mut self, now: Instant, why: String) {
+        self.last_change_reason = why;
+        self.last_change_at = Some(now);
     }
     /// Returns Some(new_paths) when a switch is due.
     pub fn tick(&mut self, now: Instant, rate_bps: u64, connections: usize,
@@ -220,8 +251,33 @@ impl AdaptivePaths {
                 enabled: bool, cfg: &AdaptiveCfg, protected: bool) -> Option<u8> {
         self.rate_bps = rate_bps; self.connections = connections;
         self.configured = cfg.busy_paths;
+        if self.hot_unavailable {
+            // Hold BEFORE the busy<=idle branch below: that branch
+            // unconditionally sets current=busy, and the drift
+            // check then re-rendered + re-POSTed a failing hot-apply
+            // every 10s tick forever.
+            let want = if !enabled || cfg.busy_paths <= cfg.idle_paths {
+                self.configured
+            } else {
+                desired_paths(cfg, rate_bps, self.current)
+            };
+            self.target = want;
+            if want == self.current {
+                self.reason = format!(
+                    "采样 {} KiB/s · {} 连接 · 档位目标 {} 条，保持 {} 条（内核不支持热调，升级 yamabiko 到 313+ 后自动升降档）",
+                    rate_bps / 1024, connections, want, self.current);
+                return None;
+            } else {
+                self.low_since = None; self.high_since = None;
+                self.reason = format!(
+                    "采样 {} KiB/s · {} 连接 · 档位目标 {} 条，内核不支持热调，保持 {} 条（升级 yamabiko 到 313+ 后自动升降档）",
+                    rate_bps / 1024, connections, want, self.current);
+                return None;
+            }
+        }
         if cfg.busy_paths <= cfg.idle_paths {
-            self.current = cfg.busy_paths; self.low_since = None; self.high_since = None;
+            self.current = cfg.busy_paths; self.target = cfg.busy_paths;
+            self.low_since = None; self.high_since = None;
             // Reason must follow the (possibly just-edited) config:
             // leaving the previous tick's text here showed a stale
             // downgrade/upgrade countdown that will never fire.
@@ -233,23 +289,32 @@ impl AdaptivePaths {
         }
         if !enabled {
             self.low_since = None; self.high_since = None;
+            self.target = self.configured;
             if self.current != self.configured {
                 self.current = self.configured; self.low_since = None; self.high_since = None;
                 self.reason = "自适应关闭，恢复配置值".into();
                 self.last_switch = Some(now);
+                self.note_change(now, self.reason.clone());
                 return Some(self.current);
             }
+            // Keep the reason current: leaving the last adaptive
+            // countdown here froze a downgrade promise in the panel
+            // after adaptive was switched off.
+            self.reason = format!(
+                "采样 {} KiB/s · {} 连接 · 自适应关，保持配置 {} 条",
+                rate_bps / 1024, connections, self.current);
             return None;
         }
         let cooled = self.last_switch
             .map(|t| now.duration_since(t).as_secs() >= cfg.cooldown_secs)
             .unwrap_or(true);
-        let desired = desired_paths(cfg, rate_bps, connections);
+        let desired = desired_paths(cfg, rate_bps, self.current);
+        self.target = desired;
         let sample = format!("采样 {} KiB/s · {} 连接 · 档位目标 {} 条",
             rate_bps / 1024, connections, desired);
         if desired > self.current {
-            // Step up fast: busy_secs sustained, cooldown does not
-            // block (slow step-down provides the hysteresis).
+            // Step up after busy_secs sustained; cooldown does not
+            // block (hysteresis + slow step-down prevent flapping).
             self.low_since = None; self.defer_since = None;
             let since = *self.high_since.get_or_insert(now);
             let elapsed = now.duration_since(since).as_secs();
@@ -258,16 +323,16 @@ impl AdaptivePaths {
                 self.current = desired; self.high_since = None;
                 self.last_switch = Some(now);
                 self.reason = format!("升档到 {} 条（{sample}）", desired);
+                self.note_change(now, self.reason.clone());
                 return Some(self.current);
             }
         } else if desired < self.current {
-            // Step down slow: target below current sustained for
+            // Step down after the target stays below current for
             // idle_secs + cooldown. Fresh-conn guard defers at most
             // one watchdog tick (10s): background churn keeps a
             // <20s-old connection present at almost every tick, so a
-            // longer defer silently pushed downgrade 60s past the
-            // displayed idle deadline (user screenshot: still 4
-            // paths at 150/120s). One tick is enough for a real
+            // longer defer silently pushed downgrade past the
+            // displayed idle deadline. One tick is enough for a real
             // burst's bytes to show up in the rate sample.
             self.high_since = None;
             let since = *self.low_since.get_or_insert(now);
@@ -300,6 +365,7 @@ impl AdaptivePaths {
                 self.current = desired; self.low_since = None; self.defer_since = None;
                 self.last_switch = Some(now);
                 self.reason = format!("降档到 {} 条（{sample}）", desired);
+                self.note_change(now, self.reason.clone());
                 return Some(self.current);
             }
         } else {
@@ -313,7 +379,11 @@ impl AdaptivePaths {
     }
     pub fn status_json(&self, enabled: bool) -> Value {
         json!({"enabled": enabled, "configuredPaths": self.configured,
-            "currentPaths": self.current, "reason": self.reason,
+            "currentPaths": self.current, "targetPaths": self.target,
+            "reason": self.reason,
+            "lastChangeReason": self.last_change_reason,
+            "lastChangeSecsAgo": self.last_change_at
+                .map(|t| t.elapsed().as_secs()),
             "rateBps": self.rate_bps, "connections": self.connections})
     }
 }
@@ -331,10 +401,6 @@ pub fn sleep_due(low_since: Option<Instant>, now: Instant, sleep_secs: u64,
             elapsed >= sleep_secs && (!protected || elapsed >= sleep_secs + 10)
         }).unwrap_or(false)
 }
-
-/// One traffic sample for a node (from Concord /connections chains).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NodeSample { pub connections: usize, pub total_bytes: u64 }
 
 /// Wake listener: lightweight SOCKS5 front-end on the port Concord
 /// expects. yamabiko itself listens on an internal port and may be
@@ -355,6 +421,10 @@ pub struct WakeListener {
     /// Start instant of each live relayed connection (fresh-conn guard).
     pub conn_starts: Arc<Mutex<Vec<Instant>>>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    /// Clone of the UDP wake socket so shutdown() can shutdown(2)
+    /// the fd and wake the blocking recv without sending a dummy
+    /// datagram (which some sandboxes/firewalls drop).
+    udp: Option<UdpSocket>,
 }
 const WAKE_MAX_CONNS: usize = 1024;
 /// RAII for one wake-listener connection: built FIRST in the handler
@@ -397,7 +467,10 @@ impl WakeListener {
              wake: WakeCallbackSlot) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .map_err(|e| format!("唤醒监听 127.0.0.1:{port} 失败: {e}"))?;
-        listener.set_nonblocking(true).ok();
+        // Blocking accept: an idle listener must cost zero timer
+        // wakeups (the old 50ms poll woke ~20x/s per node forever,
+        // keeping small hosts out of deep idle). shutdown() wakes
+        // it with a dummy self-connect.
         let stop = Arc::new(AtomicBool::new(false));
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let active_conns = Arc::new(AtomicUsize::new(0));
@@ -409,9 +482,10 @@ impl WakeListener {
                 active_conns.clone(), total_bytes.clone(), conn_starts.clone());
             let (node_id, wake) = (node_id.clone(), wake.clone());
             let accept = std::thread::Builder::new().spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                loop {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if stop.load(Ordering::Relaxed) { break; }
                             if active.fetch_add(1, Ordering::Relaxed) >= WAKE_MAX_CONNS {
                                 active.fetch_sub(1, Ordering::Relaxed);
                                 drop(stream); continue;
@@ -436,10 +510,10 @@ impl WakeListener {
                                 std::thread::sleep(Duration::from_millis(200));
                             }
                         }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(50));
+                        Err(_) => {
+                            if stop.load(Ordering::Relaxed) { break; }
+                            std::thread::sleep(Duration::from_millis(200));
                         }
-                        Err(_) => std::thread::sleep(Duration::from_millis(200)),
                     }
                 }
             });
@@ -453,14 +527,19 @@ impl WakeListener {
         // Direct UDP datagrams to the SOCKS port only wake the node
         // (Concord uses UDP ASSOCIATE, handled in the TCP path).
         // Throttled: a datagram flood must not flood the wake channel.
+        let mut udp_clone: Option<UdpSocket> = None;
         if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) {
-            udp.set_read_timeout(Some(Duration::from_millis(200))).ok();
+            udp_clone = udp.try_clone().ok();
+            // Blocking recv, same reasoning as accept above;
+            // shutdown() wakes it with a dummy datagram.
             let (stop, last) = (stop.clone(), last_activity.clone());
             let udp_thread = std::thread::Builder::new().spawn(move || {
                 let mut buf = [0u8; 2048];
                 let mut last_wake: Option<Instant> = None;
-                while !stop.load(Ordering::Relaxed) {
-                    if udp.recv(&mut buf).is_ok() {
+                loop {
+                    match udp.recv(&mut buf) {
+                      Ok(_) => {
+                        if stop.load(Ordering::Relaxed) { break; }
                         *lock(&last) = Instant::now();
                         if last_wake.map(|t| t.elapsed() >= Duration::from_secs(5))
                             .unwrap_or(true) {
@@ -475,6 +554,11 @@ impl WakeListener {
                                     .spawn(move || { let _ = w(&node_id); });
                             }
                         }
+                      }
+                      Err(_) => {
+                        if stop.load(Ordering::Relaxed) { break; }
+                        std::thread::sleep(Duration::from_millis(200));
+                      }
                     }
                 }
             });
@@ -482,12 +566,27 @@ impl WakeListener {
             // must not take the TCP listener down with it.
             if let Ok(h) = udp_thread { handles.push(h); }
         }
-        Ok(Self { port, internal_port, stop, last_activity, active_conns, total_bytes, conn_starts, handles })
+        Ok(Self { port, internal_port, stop, last_activity, active_conns,
+                  total_bytes, conn_starts, handles, udp: udp_clone })
     }
     /// Stop and join so the port is actually free before a rebind
     /// (node disable/re-enable or port reshuffle on reload).
     fn shutdown(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Wake the blocking accept/recv so join returns promptly.
+        let _ = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(500));
+        #[cfg(unix)]
+        if let Some(udp) = &self.udp {
+            use std::os::unix::io::AsRawFd;
+            extern "C" { fn shutdown(fd: i32, how: i32) -> i32; }
+            unsafe { shutdown(udp.as_raw_fd(), 2); } // SHUT_RDWR
+        }
+        #[cfg(not(unix))]
+        if let Ok(udp) = UdpSocket::bind(("127.0.0.1", 0)) {
+            let _ = udp.send_to(b"x", ("127.0.0.1", self.port));
+        }
         for h in self.handles.drain(..) { let _ = h.join(); }
     }
 }
@@ -1115,6 +1214,9 @@ pub struct CoreManager {
     /// lock (WS metrics calls it every second per panel; a wedged
     /// yamabiko used to stall wake/watchdog for 700ms x2 per node).
     probe_cache: Arc<Mutex<ProbeCache>>,
+    /// (yamabiko bin, supports 313 control-socket hot-apply),
+    /// probed once per bin path on wake.
+    hot_capable: Option<(String, bool)>,
 }
 #[derive(Clone)]
 struct ProbeTarget { key: String, sock: PathBuf, control_port: u16, metrics_port: u16 }
@@ -1302,9 +1404,23 @@ impl CoreManager {
             sleeping: HashSet::new(), idle_since: HashMap::new(),
             render_err_logged: HashMap::new(), stopped: true,
             last_start_error: None, start_failures: 0, next_start_retry: None,
-            probe_cache: Arc::new(Mutex::new(ProbeCache::default())) }
+            probe_cache: Arc::new(Mutex::new(ProbeCache::default())),
+            hot_capable: None }
     }
     pub fn is_stopped(&self) -> bool { self.stopped }
+    /// 313+ yamabiko hot-applies paths via its control socket;
+    /// older kernels cannot, and tier switches must not restart
+    /// them. Probed once per bin path (version subprocess), cached.
+    fn yamabiko_hot_capable(&mut self, state: &AppState) -> bool {
+        let bin = &state.settings.yamabiko_bin;
+        if let Some((b, ok)) = &self.hot_capable {
+            if b == bin { return *ok; }
+        }
+        let ok = core_version(bin)
+            .map(|v| yamabiko_version_hot_capable(&v)).unwrap_or(false);
+        self.hot_capable = Some((bin.clone(), ok));
+        ok
+    }
     pub fn start_retry_due(&self) -> bool {
         !self.stopped && self.next_start_retry
             .map(|t| Instant::now() >= t).unwrap_or(true)
@@ -1327,6 +1443,11 @@ impl CoreManager {
         }
     }
     pub fn clear_version_cache(&mut self) {
+        // The hot-apply capability verdict is a version judgment too:
+        // after a core update (even to the same bin path) it must be
+        // re-probed, or adaptive paths stay held at the old tier
+        // forever with a stale "upgrade to 313+" prompt.
+        self.hot_capable = None;
         // Drop cached versions and refresh in the background right
         // away (post core-update), so the next status poll already
         // shows the new binary's version.
@@ -1505,9 +1626,29 @@ impl CoreManager {
                 }
             }
             let toml = render_yamabiko_toml(&node, ep);
-            // Atomic 0600 replace: toml contains the node password,
-            // and a pre-existing looser-mode file must not keep it.
-            write_secret_atomic(&path, &toml)?;
+            // Incremental: one node's tier switch re-renders every
+            // toml; unchanged content must not rewrite the file
+            // (flash wear + mtime churn on small hosts). Mode is
+            // still enforced: a looser pre-existing file rewrites.
+            let unchanged = std::fs::read_to_string(&path)
+                .map(|old| old == toml).unwrap_or(false);
+            #[cfg(unix)]
+            let mode_ok = {
+                use std::os::unix::fs::PermissionsExt;
+                // symlink_metadata: a same-content symlink (or a
+                // setuid 04600 file) must rewrite into a plain 0600
+                // file, not be preserved by the skip.
+                std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_file()
+                        && m.permissions().mode() & 0o7777 == 0o600)
+                    .unwrap_or(false)
+            };
+            #[cfg(not(unix))]
+            let mode_ok = true;
+            if !unchanged || !mode_ok {
+                // Atomic 0600 replace: toml contains the node password.
+                write_secret_atomic(&path, &toml)?;
+            }
             let hash = {
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
@@ -1683,15 +1824,23 @@ impl CoreManager {
                                     .remove(&ep.node_id); }
                             }
                             self.render_err_logged.remove(&ep.node_id);
+                            if let Some(ad) = self.adaptive.get_mut(&ep.node_id) {
+                                ad.hot_unavailable = false;
+                                ad.rejected_until = None;
+                            }
                             continue;
                         }
                         Err(e) if e.is_invalid() => {
                             // Rejected config: keep the healthy old
                             // process (restarting would spawn into
                             // the same bad config and kill live
-                            // connections), surface the error, and
-                            // clear spawned_hash so reconciliation
-                            // retries once the config is fixed.
+                            // connections) and surface the error.
+                            // Stamp spawned_hash as attempted (like
+                            // the unavailable branch): clearing it
+                            // made adaptive_tick see divergence and
+                            // re-POST the same bad config every 10s.
+                            // A fixing edit changes the hash and
+                            // re-triggers reconciliation.
                             let msg = e.message().to_string();
                             if self.render_err_logged.get(&ep.node_id)
                                 != Some(&msg) {
@@ -1707,11 +1856,53 @@ impl CoreManager {
                                 Some(w) => combine_errors(w, &msg),
                                 None => msg,
                             });
-                            self.spawned_hashes.remove(&ep.node_id);
+                            match self.config_hashes.get(&ep.node_id) {
+                                Some(h) => { self.spawned_hashes
+                                    .insert(ep.node_id.clone(), *h); }
+                                None => { self.spawned_hashes
+                                    .remove(&ep.node_id); }
+                            }
+                            continue;
+                        }
+                        Err(e) if matches!(e, HotApplyError::Unavailable(_)) => {
+                            // No control socket (old kernel): hold
+                            // the running process and its paths.
+                            // Restarting to apply a tier/config
+                            // change is exactly what hot-apply
+                            // replaced; the edit lands on next wake
+                            // or after upgrading yamabiko to 313+.
+                            let msg = format!(
+                                "内核不支持热调，保持当前配置运行（升级 yamabiko 到 313+ 后生效）: {e}");
+                            if self.render_err_logged.get(&ep.node_id)
+                                != Some(&msg) {
+                                eprintln!("[cores] yamabiko {} {msg}", ep.name);
+                                proc.logs.push(format!(
+                                    "[cores] {} {msg}", ep.name));
+                                self.render_err_logged
+                                    .insert(ep.node_id.clone(), msg.clone());
+                            }
+                            proc.last_error = Some(msg);
+                            if let Some(ad) = self.adaptive.get_mut(&ep.node_id) {
+                                ad.hot_unavailable = true;
+                            }
+                            // Stamp as attempted: retrying sync every
+                            // tick would hot-apply-fail forever; a
+                            // further edit changes the hash and
+                            // re-triggers reconciliation.
+                            match self.config_hashes.get(&ep.node_id) {
+                                Some(h) => { self.spawned_hashes
+                                    .insert(ep.node_id.clone(), *h); }
+                                None => { self.spawned_hashes
+                                    .remove(&ep.node_id); }
+                            }
                             continue;
                         }
                         Err(e) => {
-                            eprintln!("[cores] yamabiko {} 热调失败回退重启: {e}",
+                            // Restart-required field on a hot-capable
+                            // kernel (listen/password/...): a config
+                            // edit, not a tier switch -- restart to
+                            // apply it.
+                            eprintln!("[cores] yamabiko {} 配置需重启生效: {e}",
                                       ep.name);
                             proc.stop();
                             restarting = true;
@@ -1854,9 +2045,11 @@ impl CoreManager {
             // (sync marked it sleeping): fall through to the wake
             // spawn below for one immediate retry at busy paths.
         }
-        // Wake implies traffic: start at busy paths, not the frozen
-        // idle value, or adaptive upgrade restarts yamabiko 30s later
-        // and kills the very connections that woke it.
+        // Wake at the idle tier (usually 1 path): a connectivity
+        // check must not pull up every path. Sustained bandwidth
+        // hot-applies more paths on demand. Old kernels without
+        // hot-apply wake at the configured paths and simply hold
+        // them -- tier switches never restart yamabiko anymore.
         if state.settings.adaptive_paths {
             let configured = if state.settings.adaptive_busy_paths > 0 {
                 state.settings.adaptive_busy_paths
@@ -1864,10 +2057,20 @@ impl CoreManager {
                 state.tsubasa_nodes.iter().find(|n| n.id == node_id)
                     .and_then(|n| n.advanced.paths).unwrap_or(4)
             };
-            if let Some(ad) = self.adaptive.get_mut(node_id) {
-                ad.current = configured;
-                ad.low_since = None; ad.high_since = None; ad.defer_since = None;
-            }
+            let hot = self.yamabiko_hot_capable(state);
+            let start = if hot {
+                state.settings.adaptive_idle_paths.min(configured)
+            } else { configured };
+            let ad = self.adaptive.entry(node_id.to_string())
+                .or_insert_with(|| AdaptivePaths::new(configured));
+            ad.configured = configured;
+            ad.current = start;
+            ad.target = start;
+            ad.hot_unavailable = !hot;
+            ad.low_since = None; ad.high_since = None; ad.defer_since = None;
+            ad.note_change(Instant::now(), format!(
+                "唤醒启动 {} 条（{}）", start,
+                if hot { "热调按需升档" } else { "内核不支持热调，保持配置条数" }));
         }
         self.render_yamabiko_configs(state)?;
         let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
@@ -1903,8 +2106,7 @@ impl CoreManager {
     }
     /// Evaluate adaptive paths for every enabled tsubasa node; restart
     /// only the yamabiko whose paths value changed.
-    pub fn adaptive_tick(&mut self, state: &AppState,
-                         samples: &HashMap<String, NodeSample>) {
+    pub fn adaptive_tick(&mut self, state: &AppState) {
         if self.stopped { return; }
         let eps = tsubasa_endpoints(state);
         let aligned = self.yamabiko_ids
@@ -1951,11 +2153,9 @@ impl CoreManager {
                 idle_paths: st.adaptive_idle_paths, busy_paths: configured,
                 idle_secs: st.adaptive_idle_mins as u64 * 60,
                 busy_secs: st.adaptive_busy_secs as u64,
-                busy_bps: st.adaptive_busy_kbps as u64 * 1024,
-                busy_conns: st.adaptive_busy_conns as usize,
+                path_bps: st.adaptive_path_kbps as u64 * 1024,
                 cooldown_secs: st.adaptive_cooldown_secs as u64,
             };
-            let sample = samples.get(&ep.node_id).copied().unwrap_or_default();
             // Idle reclaim supersedes adaptive paths.
             let sleep_mins = state.settings.yamabiko_idle_sleep_mins;
             let wake_active = self.wake_listeners.get(&ep.node_id)
@@ -1963,8 +2163,9 @@ impl CoreManager {
             // Rate from the wake listener's byte counter (both
             // directions): Concord /connections totals shrink as
             // connections close, which made delta rates stick at 0.
-            // Busy-conns sample口径: Concord /connections chains
-            // containing this node name, max wake-listener live conns.
+            // Connection count is display-only now (tiers are
+            // rate-driven), so the watchdog no longer fetches
+            // Concord /connections every 10s.
             let wake_bytes = self.wake_listeners.get(&ep.node_id)
                 .map(|w| w.total_bytes.load(Ordering::Relaxed)).unwrap_or(0);
             let rate = match self.adaptive_prev.get(&ep.node_id) {
@@ -1975,7 +2176,7 @@ impl CoreManager {
                 None => 0,
             };
             self.adaptive_prev.insert(ep.node_id.clone(), (wake_bytes, now));
-            let connections = sample.connections.max(wake_active);
+            let connections = wake_active;
             // Fresh-connection guard: a conn started <20s ago may not
             // have registered bytes yet; defer switch/sleep one tick.
             // Persistent idle conns and probes do NOT protect.
@@ -2017,6 +2218,11 @@ impl CoreManager {
                 }
                 self.sleeping.insert(ep.node_id.clone());
                 self.idle_since.remove(&ep.node_id);
+                if let Some(ad) = self.adaptive.get_mut(&ep.node_id) {
+                    ad.note_change(now, format!(
+                        "空闲回收睡眠（低流量 {} 分钟，采样 {} KiB/s）",
+                        sleep_mins, rate / 1024));
+                }
                 continue;
             }
             // paths only exists in UDP mode and is ignored by raw TOML;
@@ -2026,26 +2232,58 @@ impl CoreManager {
             if raw || node.transport == "tcp" || node.transport == "faketcp" {
                 continue;
             }
+            // Refresh the capability verdict for the current bin
+            // (cached per bin path, re-probed after core updates):
+            // a node held on an old kernel must resume adaptive
+            // switching once yamabiko is upgraded to 313+, without
+            // waiting for a sleep/wake cycle to re-learn it.
+            let prev_bin = self.hot_capable.as_ref().map(|(b, _)| b.clone());
+            let hot = self.yamabiko_hot_capable(state);
             let ad = self.adaptive.entry(ep.node_id.clone())
                 .or_insert_with(|| AdaptivePaths::new(configured));
             if ad.configured != configured && ad.current == ad.configured {
                 ad.current = configured; // follow edited busy paths
             }
+            // Only a bin change (or a not-capable verdict) resets the
+            // flag: overwriting it every tick from the version cache
+            // erased a socket-missing verdict learned from a failed
+            // hot-apply and re-POSTed on a timer forever.
+            if !hot || prev_bin.as_deref() != Some(state.settings.yamabiko_bin.as_str()) {
+                ad.hot_unavailable = !hot;
+            }
+            let old_paths = self.rendered_paths.get(&ep.node_id)
+                .copied().unwrap_or(ad.current);
+            // What the running process actually has: on a failed
+            // apply, current must revert to THIS, not old_paths --
+            // with adaptive off, rendered_paths is the node config
+            // (e.g. 4) while the process still runs the old tier
+            // (1), and reverting to rendered falsely reported 4.
+            let prev_current = ad.current;
             let switched = ad.tick_cfg(now, rate, connections,
                                        state.settings.adaptive_paths, &cfg, protected);
-            // Also restart when current drifted from what is rendered
+            // Also apply when current drifted from what is rendered
             // (busy-paths edited, idle-paths raised to busy, ...).
-            let drifted = self.rendered_paths.get(&ep.node_id)
+            let drifted = !ad.hot_unavailable
+                && self.rendered_paths.get(&ep.node_id)
                 .map(|r| *r != ad.current).unwrap_or(false)
                 && self.yamabiko.get_mut(i).map(|p| p.running()).unwrap_or(false);
+            if (switched.is_some() || drifted)
+                && ad.rejected_until.map(|t| now < t).unwrap_or(false) {
+                // Same config was just rejected; hold the old tier
+                // until the backoff expires instead of render+POST
+                // every 10s tick.
+                ad.current = prev_current;
+                ad.reason = format!(
+                    "配置被 yamabiko 拒绝，保持 {} 条（稍后重试）", prev_current);
+                continue;
+            }
             if switched.is_some() || drifted {
                 let new_paths = ad.current;
                 let reason = ad.reason.clone();
+                let spawned_before = self.spawned_hashes.get(&ep.node_id).copied();
                 // Render first: on failure keep the running process
                 // on its old config and retry next tick (rendered_paths
                 // still differs from ad.current, so drift re-fires).
-                // Previously the error was ignored and yamabiko was
-                // stop+spawned on the stale toml every tick.
                 if let Err(e) = self.render_yamabiko_configs(state) {
                     if self.render_err_logged.get(&ep.node_id) != Some(&e) {
                         eprintln!("[adaptive-paths] {} render failed, keep running: {e}",
@@ -2060,105 +2298,78 @@ impl CoreManager {
                     continue;
                 }
                 self.render_err_logged.remove(&ep.node_id);
-                // Hot-apply via the 313 control socket first: paths
-                // changes in effect without dropping connections.
-                // Old kernels (no socket) or restart-required
-                // settings fall back to a process restart; a
-                // rejected (invalid) config keeps the old process.
                 let running = self.yamabiko.get_mut(i)
                     .map(|p| p.running()).unwrap_or(false);
-                if running {
-                    match hot_apply_yamabiko_config(&self.dir, &ep.node_id) {
-                        Ok(()) => {
-                            let msg = format!(
-                                "[adaptive-paths] {} paths -> {} 热调生效不重启 ({})",
-                                ep.name, new_paths, reason);
-                            eprintln!("{msg}");
-                            if let Some(proc) = self.yamabiko.get_mut(i) {
-                                proc.logs.push(msg);
-                            }
-                            match self.config_hashes.get(&ep.node_id) {
-                                Some(h) => { self.spawned_hashes
-                                    .insert(ep.node_id.clone(), *h); }
-                                None => { self.spawned_hashes
-                                    .remove(&ep.node_id); }
-                            }
-                            continue;
-                        }
-                        Err(e) if e.is_invalid() => {
-                            // Keep the healthy old process; clearing
-                            // spawned_hash makes the divergence
-                            // check at the top of the next tick
-                            // retry via sync once fixed.
-                            let msg = e.message().to_string();
-                            if self.render_err_logged.get(&ep.node_id)
-                                != Some(&msg) {
-                                eprintln!("[adaptive-paths] {} 配置被拒，保留旧进程: {msg}",
-                                          ep.name);
-                                if let Some(proc) = self.yamabiko.get_mut(i) {
-                                    proc.logs.push(format!(
-                                        "[adaptive-paths] {} 配置被拒，保留旧进程: {msg}",
-                                        ep.name));
-                                }
-                                self.render_err_logged
-                                    .insert(ep.node_id.clone(), msg.clone());
-                            }
-                            if let Some(proc) = self.yamabiko.get_mut(i) {
-                                proc.last_error = Some(msg);
-                            }
-                            self.spawned_hashes.remove(&ep.node_id);
-                            continue;
-                        }
-                        Err(e) => eprintln!(
-                            "[adaptive-paths] {} 热调失败回退重启: {e}", ep.name),
-                    }
+                if !running {
+                    // Next spawn picks the rendered paths up.
+                    continue;
                 }
-                let msg = format!("[adaptive-paths] {} paths -> {} ({})",
-                    ep.name, new_paths, reason);
-                eprintln!("{msg}");
-                if let Some(proc) = self.yamabiko.get_mut(i) { proc.logs.push(msg); }
-                let mut spawn_result: Result<(), String> =
-                    Err("自适应 paths 重启 yamabiko 失败".into());
-                if let Some(proc) = self.yamabiko.get_mut(i) {
-                    proc.stop();
-                    let cfg = self.dir.join("yamabiko").join(format!("{}.toml", ep.node_id));
-                    spawn_result = Self::spawn_yamabiko(proc, state, &cfg);
-                }
-                match spawn_result {
+                // Tier switches are hot-apply only. Restarting
+                // yamabiko to change paths dropped live connections;
+                // a kernel without the control socket simply holds
+                // its current paths until upgraded to 313+.
+                match hot_apply_yamabiko_config(&self.dir, &ep.node_id) {
                     Ok(()) => {
-                        // Instant-exit check, same as sync: a dead
-                        // process must not keep spawned_hash stamped
-                        // as if the new paths were live.
-                        std::thread::sleep(Duration::from_millis(700));
-                        if self.yamabiko.get_mut(i)
-                            .map(|p| p.running()).unwrap_or(false) {
-                            if let Some(h) = self.config_hashes.get(&ep.node_id) {
-                                self.spawned_hashes.insert(ep.node_id.clone(), *h);
-                            }
-                        } else {
-                            let exit = self.yamabiko.get_mut(i)
-                                .and_then(|p| p.last_error.clone())
-                                .unwrap_or_else(|| "进程启动后立即退出".into());
-                            eprintln!("[adaptive-paths] {} 重启后立即退出: {exit}",
-                                      ep.name);
-                            if let Some(proc) = self.yamabiko.get_mut(i) {
-                                proc.logs.push(format!(
-                                    "[adaptive-paths] {} 重启后立即退出: {exit}",
-                                    ep.name));
-                                proc.last_error = Some(exit);
-                            }
-                            // Let the next wake retry instead of
-                            // staying dead.
-                            self.sleeping.insert(ep.node_id.clone());
-                            self.spawned_hashes.remove(&ep.node_id);
+                        let msg = format!(
+                            "[adaptive-paths] {} paths -> {} 热调生效不重启 ({})",
+                            ep.name, new_paths, reason);
+                        eprintln!("{msg}");
+                        if let Some(proc) = self.yamabiko.get_mut(i) {
+                            proc.logs.push(msg);
+                        }
+                        if let Some(ad) = self.adaptive.get_mut(&ep.node_id) {
+                            ad.hot_unavailable = false;
+                        }
+                        match self.config_hashes.get(&ep.node_id) {
+                            Some(h) => { self.spawned_hashes
+                                .insert(ep.node_id.clone(), *h); }
+                            None => { self.spawned_hashes
+                                .remove(&ep.node_id); }
                         }
                     }
                     Err(e) => {
-                        if let Some(proc) = self.yamabiko.get_mut(i) {
-                            proc.last_error = Some(e);
+                        let invalid = e.is_invalid();
+                        let msg = e.message().to_string();
+                        // Hold the old tier: revert current and the
+                        // rendered toml so nothing diverges and no
+                        // restart is ever triggered for a tier switch.
+                        if let Some(ad) = self.adaptive.get_mut(&ep.node_id) {
+                            ad.current = prev_current;
+                            ad.target = new_paths;
+                            if invalid {
+                                ad.rejected_until = Some(
+                                    now + Duration::from_secs(60));
+                            } else { ad.hot_unavailable = true; }
+                            ad.reason = if invalid {
+                                format!("配置被 yamabiko 拒绝，保持 {} 条: {msg}",
+                                    prev_current)
+                            } else {
+                                format!("内核不支持热调，保持 {} 条（升级 yamabiko 到 313+ 后自动升降档）",
+                                    prev_current)
+                            };
+                            ad.note_change(now, ad.reason.clone());
                         }
-                        self.sleeping.insert(ep.node_id.clone());
-                        self.spawned_hashes.remove(&ep.node_id);
+                        let _ = self.render_yamabiko_configs(state);
+                        match spawned_before {
+                            Some(h) => { self.spawned_hashes
+                                .insert(ep.node_id.clone(), h); }
+                            None => { self.spawned_hashes
+                                .remove(&ep.node_id); }
+                        }
+                        if self.render_err_logged.get(&ep.node_id) != Some(&msg) {
+                            eprintln!("[adaptive-paths] {} 热调未生效，保持 {} 条: {msg}",
+                                      ep.name, old_paths);
+                            if let Some(proc) = self.yamabiko.get_mut(i) {
+                                proc.logs.push(format!(
+                                    "[adaptive-paths] {} 热调未生效，保持 {} 条: {msg}",
+                                    ep.name, old_paths));
+                            }
+                            self.render_err_logged
+                                .insert(ep.node_id.clone(), msg.clone());
+                        }
+                        if let Some(proc) = self.yamabiko.get_mut(i) {
+                            proc.last_error = Some(msg);
+                        }
                     }
                 }
             }
@@ -2312,6 +2523,7 @@ impl CoreManager {
                 "adaptiveBusySecs": st.adaptive_busy_secs,
                 "adaptiveBusyKbps": st.adaptive_busy_kbps,
                 "adaptiveBusyConns": st.adaptive_busy_conns,
+                "adaptivePathKbps": st.adaptive_path_kbps,
                 "adaptiveCooldownSecs": st.adaptive_cooldown_secs,
                 "yamabikoIdleSleepMins": st.yamabiko_idle_sleep_mins },
             "concordVersion": concord_version,
@@ -2322,6 +2534,16 @@ impl CoreManager {
         for p in &self.yamabiko { out.extend(p.logs.tail(n)); }
         out
     }
+}
+
+/// "yamabiko 313.34 (wire protocol 2; ...)" -> hot-apply capable
+/// from 313 (control socket POST /config). Unparseable = not capable
+/// (conservative: hold paths, never restart for a tier switch).
+pub fn yamabiko_version_hot_capable(version: &str) -> bool {
+    version.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .filter(|t| t.contains('.'))
+        .find_map(|t| t.split('.').next()?.parse::<u32>().ok())
+        .map(|major| major >= 313).unwrap_or(false)
 }
 
 pub fn core_version(bin: &str) -> Option<String> {
@@ -3057,12 +3279,12 @@ mod adaptive_tests {
     }
     fn t0() -> Instant { Instant::now() }
     #[test]
-    fn downgrades_only_after_five_idle_minutes() {
+    fn downgrades_only_after_idle_minutes() {
         let mut ad = AdaptivePaths::new(4);
         let t = t0();
         assert_eq!(ad.tick(t, 0, 0, true), None);
-        assert_eq!(ad.tick(t + Duration::from_secs(299), 0, 0, true), None);
-        assert_eq!(ad.tick(t + Duration::from_secs(300), 0, 0, true), Some(1));
+        assert_eq!(ad.tick(t + Duration::from_secs(119), 0, 0, true), None);
+        assert_eq!(ad.tick(t + Duration::from_secs(120), 0, 0, true), Some(1));
     }
     #[test]
     fn probes_and_idle_conns_do_not_block_downgrade() {
@@ -3071,7 +3293,7 @@ mod adaptive_tests {
         let mut ad = AdaptivePaths::new(6);
         let t = t0();
         let mut switched = None;
-        for sec in (0..=300).step_by(10) {
+        for sec in (0..=120).step_by(10) {
             let conns = if sec % 60 == 0 { 3 } else { 2 };
             switched = ad.tick(t + Duration::from_secs(sec), 2 * 1024, conns, true)
                 .or(switched);
@@ -3085,10 +3307,10 @@ mod adaptive_tests {
         let t = t0();
         let cfg = AdaptiveCfg::default();
         ad.tick_cfg(t, 0, 1, true, &cfg, false);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(300), 0, 1, true, &cfg, true), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(120), 0, 1, true, &cfg, true), None);
         assert!(ad.reason.contains("新连接保护"), "{}", ad.reason);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(309), 0, 1, true, &cfg, true), None);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(310), 0, 1, true, &cfg, true), Some(1));
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(129), 0, 1, true, &cfg, true), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(130), 0, 1, true, &cfg, true), Some(1));
     }
     #[test]
     fn screenshot_low_rate_fresh_conns_still_downgrade() {
@@ -3098,8 +3320,8 @@ mod adaptive_tests {
         // (protected=true); that must defer at most one tick, not
         // silently add 60s past the displayed idle deadline.
         let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 4,
-            idle_secs: 120, busy_secs: 5, busy_bps: 256 * 1024,
-            busy_conns: 15, cooldown_secs: 30 };
+            idle_secs: 120, busy_secs: 5, path_bps: 512 * 1024,
+            cooldown_secs: 30 };
         let mut ad = AdaptivePaths::new(4);
         let t = t0();
         let mut switched_at = None;
@@ -3118,57 +3340,99 @@ mod adaptive_tests {
         let mut ad = AdaptivePaths::new(4);
         let t = t0();
         ad.tick(t, 0, 0, true);
-        ad.tick(t + Duration::from_secs(290), 1_000_000, 2, true); // full tier
-        assert_eq!(ad.tick(t + Duration::from_secs(400), 0, 0, true), None);
-        assert_eq!(ad.tick(t + Duration::from_secs(700), 0, 0, true), Some(1));
+        ad.tick(t + Duration::from_secs(110), 20 * 1024 * 1024, 2, true);
+        assert_eq!(ad.tick(t + Duration::from_secs(220), 0, 0, true), None);
+        assert_eq!(ad.tick(t + Duration::from_secs(340), 0, 0, true), Some(1));
     }
     #[test]
     fn many_idle_conns_do_not_upgrade() {
         let mut ad = AdaptivePaths::new(4);
         ad.current = 1;
         let t = t0();
+        // 20 connections at background-sync rate: never upgrades.
         for sec in (0..=120).step_by(10) {
-            assert_eq!(ad.tick(t + Duration::from_secs(sec), 1024, 20, true), None);
+            assert_eq!(ad.tick(t + Duration::from_secs(sec), 100 * 1024, 20, true), None);
         }
         assert_eq!(ad.current, 1);
-        // Same conn count with real rate upgrades after busy_secs.
-        ad.tick(t + Duration::from_secs(130), 100 * 1024, 20, true);
-        assert_eq!(ad.tick(t + Duration::from_secs(161), 100 * 1024, 20, true), Some(4));
+        // Sustained rate above the 512 KiB/s tier upgrades to 2.
+        ad.tick(t + Duration::from_secs(130), 600 * 1024, 20, true);
+        assert_eq!(ad.tick(t + Duration::from_secs(144), 600 * 1024, 20, true), None);
+        assert_eq!(ad.tick(t + Duration::from_secs(145), 600 * 1024, 20, true), Some(2));
     }
     #[test]
-    fn tier_mapping_paths6_busy15() {
-        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 6, busy_conns: 15,
-            busy_bps: 256 * 1024, ..Default::default() };
-        let r = 100 * 1024; // meaningful rate, below 2/3 busy_bps
-        assert_eq!(desired_paths(&cfg, r, 15), 6);
-        assert_eq!(desired_paths(&cfg, r, 14), 4);
-        assert_eq!(desired_paths(&cfg, r, 10), 4);
-        assert_eq!(desired_paths(&cfg, r, 9), 2);
-        assert_eq!(desired_paths(&cfg, r, 5), 2);
-        // Below 1/3 conns: rate floor tier; idle rate: idle paths
-        // regardless of persistent idle connections.
-        assert_eq!(desired_paths(&cfg, r, 4), 2);
-        assert_eq!(desired_paths(&cfg, 2 * 1024, 20), 1);
-        // Rate tiers alone.
-        assert_eq!(desired_paths(&cfg, 256 * 1024, 0), 6);
-        assert_eq!(desired_paths(&cfg, 180 * 1024, 0), 4);
-        assert_eq!(desired_paths(&cfg, 40 * 1024, 0), 2);
+    fn tier_mapping_on_demand_bandwidth() {
+        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 8,
+            ..Default::default() };
+        let kib = 1024u64;
+        // Daily use stays on one path regardless of connections.
+        assert_eq!(desired_paths(&cfg, 32 * kib, 1), 1);
+        assert_eq!(desired_paths(&cfg, 500 * kib, 1), 1);
+        assert_eq!(desired_paths(&cfg, 512 * kib, 1), 1);
+        assert_eq!(desired_paths(&cfg, 513 * kib, 1), 2);
+        assert_eq!(desired_paths(&cfg, 2 * 1024 * kib, 1), 2);
+        assert_eq!(desired_paths(&cfg, 3 * 1024 * kib, 1), 3);
+        assert_eq!(desired_paths(&cfg, 6 * 1024 * kib, 1), 4);
+        assert_eq!(desired_paths(&cfg, 11 * 1024 * kib, 1), 5);
+        assert_eq!(desired_paths(&cfg, 40 * 1024 * kib, 1), 8);
+        // Cap respected; hysteresis holds tier at 70% of threshold.
+        let cfg4 = AdaptiveCfg { busy_paths: 4, ..cfg };
+        assert_eq!(desired_paths(&cfg4, 40 * 1024 * kib, 1), 4);
+        assert_eq!(desired_paths(&cfg, 400 * kib, 2), 2);
+        assert_eq!(desired_paths(&cfg, 300 * kib, 2), 1);
+        // Idle floor above 1 respected.
+        let cfg_idle2 = AdaptiveCfg { idle_paths: 2, ..cfg };
+        assert_eq!(desired_paths(&cfg_idle2, 0, 2), 2);
+    }
+    #[test]
+    fn hot_unavailable_holds_paths_and_prompts_upgrade() {
+        let mut ad = AdaptivePaths::new(4);
+        ad.hot_unavailable = true;
+        let t = t0();
+        for sec in [0, 600, 3600] {
+            assert_eq!(ad.tick(t + Duration::from_secs(sec), 0, 0, true), None);
+        }
+        assert_eq!(ad.current, 4);
+        assert_eq!(ad.target, 1);
+        assert!(ad.reason.contains("不支持热调"), "{}", ad.reason);
+        assert!(yamabiko_version_hot_capable("yamabiko 313.34 (wire protocol 2)"));
+        assert!(!yamabiko_version_hot_capable("yamabiko 312.25 (wire protocol 2)"));
+        assert!(!yamabiko_version_hot_capable("unknown"));
+    }
+    #[test]
+    fn hot_unavailable_busy_le_idle_holds_current() {
+        // busy<=idle must not raise current behind the hold: the
+        // drift check would re-POST a failing hot-apply every tick
+        // and the panel would report paths the process never got.
+        let cfg = AdaptiveCfg { idle_paths: 4, busy_paths: 4,
+            ..Default::default() };
+        let mut ad = AdaptivePaths::new(4);
+        ad.current = 1; ad.hot_unavailable = true;
+        let t = t0();
+        for sec in [0, 10, 20] {
+            assert_eq!(ad.tick_cfg(t + Duration::from_secs(sec),
+                0, 0, true, &cfg, false), None);
+            assert_eq!(ad.current, 1);
+        }
+        // Disabled adaptive + hot unavailable also holds.
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(30),
+            0, 0, false, &AdaptiveCfg::default(), false), None);
+        assert_eq!(ad.current, 1);
     }
     #[test]
     fn tier_step_down_slow_step_up_fast() {
-        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 6, busy_conns: 15,
+        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 6,
             idle_secs: 300, busy_secs: 10, cooldown_secs: 60,
             ..Default::default() };
         let mut ad = AdaptivePaths::new(6);
         let t = t0();
-        // 7 conns meaningful rate -> target 2, only after idle_secs.
-        assert_eq!(ad.tick_cfg(t, 100 * 1024, 7, true, &cfg, false), None);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(299), 100 * 1024, 7, true, &cfg, false), None);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(300), 100 * 1024, 7, true, &cfg, false), Some(2));
+        // 600 KiB/s -> target 2, only after idle_secs.
+        assert_eq!(ad.tick_cfg(t, 600 * 1024, 7, true, &cfg, false), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(299), 600 * 1024, 7, true, &cfg, false), None);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(300), 600 * 1024, 7, true, &cfg, false), Some(2));
         assert!(ad.reason.contains("档位"));
-        // Back to 12 conns -> target 4 after busy_secs, cooldown ignored.
-        ad.tick_cfg(t + Duration::from_secs(301), 100 * 1024, 12, true, &cfg, false);
-        assert_eq!(ad.tick_cfg(t + Duration::from_secs(311), 100 * 1024, 12, true, &cfg, false), Some(4));
+        // 3 MiB/s -> target 3 after busy_secs, cooldown ignored.
+        ad.tick_cfg(t + Duration::from_secs(301), 3 * 1024 * 1024, 12, true, &cfg, false);
+        assert_eq!(ad.tick_cfg(t + Duration::from_secs(311), 3 * 1024 * 1024, 12, true, &cfg, false), Some(3));
     }
     #[test]
     fn sleep_due_ignores_probes_but_not_traffic() {
@@ -3188,17 +3452,38 @@ mod adaptive_tests {
         let mut ad = AdaptivePaths::new(4);
         let t = t0();
         ad.tick(t, 0, 0, true);
-        assert_eq!(ad.tick(t + Duration::from_secs(300), 0, 0, true), Some(1));
-        // Step up is fast: busy_secs sustained, cooldown ignored.
-        ad.tick(t + Duration::from_secs(301), 1_000_000, 8, true);
-        assert_eq!(ad.tick(t + Duration::from_secs(331), 1_000_000, 8, true), Some(4));
+        assert_eq!(ad.tick(t + Duration::from_secs(120), 0, 0, true), Some(1));
+        ad.tick(t + Duration::from_secs(121), 20 * 1024 * 1024, 8, true);
+        assert_eq!(ad.tick(t + Duration::from_secs(136), 20 * 1024 * 1024, 8, true), Some(4));
+        assert!(ad.last_change_reason.contains("升档"));
+    }
+    #[test]
+    fn screenshot_idle_conns_do_not_upgrade_from_one() {
+        // User screenshot: 1 KiB/s, 7 connections, target/current 1,
+        // yet yamabiko detail showed 4 flows with 2 active. Our
+        // state machine must not be the one raising paths: below
+        // the 32 KiB/s meaningful-rate floor the desired tier is
+        // idle regardless of connection count, indefinitely.
+        let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 4,
+            idle_secs: 120, busy_secs: 5, path_bps: 512 * 1024,
+            cooldown_secs: 30 };
+        let mut ad = AdaptivePaths::new(4);
+        ad.current = 1;
+        let t = t0();
+        for secs in [0, 10, 60, 300, 600] {
+            assert_eq!(ad.tick_cfg(t + Duration::from_secs(secs),
+                1024, 7, true, &cfg, true), None);
+            assert_eq!(ad.current, 1);
+        }
+        assert!(ad.reason.contains("档位目标 1 条"), "{}", ad.reason);
+        assert!(ad.reason.contains("保持 1 条"), "{}", ad.reason);
     }
     #[test]
     fn brief_spike_does_not_upgrade() {
         let mut ad = AdaptivePaths::new(4);
         ad.current = 1;
         let t = t0();
-        ad.tick(t, 1_000_000, 8, true);
+        ad.tick(t, 20 * 1024 * 1024, 8, true);
         ad.tick(t + Duration::from_secs(10), 0, 0, true); // spike over, timer reset
         assert_eq!(ad.tick(t + Duration::from_secs(60), 0, 0, true), None);
         assert_eq!(ad.current, 1);
@@ -3322,11 +3607,12 @@ mod adaptive_tests {
         let t = t0();
         // Busy while already at busy paths (high_since must not arm),
         // then idle downgrade, then busy must sustain full busy_secs.
-        ad.tick(t, 1_000_000, 8, true);
+        ad.tick(t, 20 * 1024 * 1024, 8, true);
         ad.tick(t + Duration::from_secs(10), 0, 0, true);
-        assert_eq!(ad.tick(t + Duration::from_secs(310), 0, 0, true), Some(1));
-        ad.tick(t + Duration::from_secs(311), 1_000_000, 8, true);
-        assert_eq!(ad.tick(t + Duration::from_secs(340), 1_000_000, 8, true), None);
+        assert_eq!(ad.tick(t + Duration::from_secs(130), 0, 0, true), Some(1));
+        ad.tick(t + Duration::from_secs(131), 20 * 1024 * 1024, 8, true);
+        assert_eq!(ad.tick(t + Duration::from_secs(145), 20 * 1024 * 1024, 8, true), None);
+        assert_eq!(ad.tick(t + Duration::from_secs(146), 20 * 1024 * 1024, 8, true), Some(4));
     }
 
     #[test]
@@ -3792,13 +4078,14 @@ mod adaptive_tests {
         let h = serve_hot(&dir, 400, "invalid config: bad paths", None);
         mgr.sync_yamabiko(&state).unwrap();
         let _ = h.join();
-        // Old process untouched, error surfaced, spawned cleared so
-        // reconciliation retries after the config is fixed.
+        // Old process untouched, error surfaced, spawned stamped
+        // as attempted so adaptive_tick does not re-POST the same
+        // bad config every 10s (a fixing edit changes the hash).
         assert!(mgr.yamabiko[0].running());
         assert_eq!(mgr.yamabiko[0].pid(), pid);
         assert!(mgr.yamabiko[0].last_error.as_deref()
             .unwrap_or("").contains("invalid config"));
-        assert!(!mgr.spawned_hashes.contains_key("n1"));
+        assert_eq!(mgr.spawned_hashes.get("n1"), Some(&2));
         assert!(!mgr.sleeping.contains("n1"));
         mgr.stop_all();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3872,7 +4159,7 @@ mod adaptive_tests {
         let pid = mgr.yamabiko[0].pid();
         let h = serve_hot(&dir, 200, "saved 10 bytes: in effect",
             Some("{\"settings\":{\"problem\":\"\",\"restart\":[]}}"));
-        mgr.adaptive_tick(&state, &HashMap::new());
+        mgr.adaptive_tick(&state);
         let _ = h.join();
         assert_eq!(mgr.spawned_hashes.get("n1"),
                    mgr.config_hashes.get("n1"));
@@ -3883,29 +4170,80 @@ mod adaptive_tests {
 
     #[cfg(unix)]
     #[test]
-    fn adaptive_restart_instant_exit_marks_sleeping() {
-        let dir = mgr_dir("adaptive-instant-exit");
+    fn adaptive_switch_without_hot_apply_holds_paths_no_restart() {
+        // No control socket (old kernel): a tier switch must hold
+        // the current paths and prompt an upgrade, never restart
+        // yamabiko (the old restart-to-downgrade path is gone).
+        let dir = mgr_dir("adaptive-no-hot");
         let base = free_port();
-        let mut state = one_node_state(base);
-        state.settings.yamabiko_bin =
-            write_script(&dir, "fake-yamabiko", "#!/bin/sh\nexit 1\n");
+        let state = one_node_state(base);
         let mut mgr = mgr_with_sleeping_proc(dir.clone());
         let wl = WakeListener::start("n1".into(), base, base + 1,
                                      mgr.wake_cb.clone()).unwrap();
         mgr.wake_listeners.insert("n1".into(), wl);
         let mut ad = AdaptivePaths::new(4);
-        ad.current = 1; // drifted from rendered 4 -> restart path
+        ad.current = 1; // drifted from rendered 4 -> switch attempt
         mgr.adaptive.insert("n1".into(), ad);
         mgr.rendered_paths.insert("n1".into(), 4);
         mgr.config_hashes.insert("n1".into(), 42);
         mgr.spawned_hashes.insert("n1".into(), 42);
-        mgr.adaptive_tick(&state, &HashMap::new());
-        assert!(!mgr.yamabiko[0].running());
-        assert!(mgr.sleeping.contains("n1"));
-        assert!(!mgr.spawned_hashes.contains_key("n1"));
-        assert!(mgr.yamabiko[0].last_error.as_deref()
-            .unwrap_or("").contains("进程退出"));
+        let pid = mgr.yamabiko[0].pid();
+        mgr.adaptive_tick(&state);
+        assert!(mgr.yamabiko[0].running());
+        assert_eq!(mgr.yamabiko[0].pid(), pid);
+        assert!(!mgr.sleeping.contains("n1"));
+        let ad = mgr.adaptive.get("n1").unwrap();
+        // Honest hold: current stays what the process runs (1),
+        // not the rendered/configured 4 it never applied.
+        assert_eq!(ad.current, 1);
+        assert!(ad.hot_unavailable);
+        assert!(ad.reason.contains("不支持热调"), "{}", ad.reason);
+        assert_eq!(mgr.rendered_paths.get("n1"), Some(&4));
         mgr.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wake_starts_at_idle_paths_on_hot_kernel_full_on_old() {
+        for (version, want) in [("313.34", 1u8), ("312.25", 4u8)] {
+            let dir = mgr_dir(&format!("wake-{version}"));
+            let base = free_port();
+            let mut state = one_node_state(base);
+            // Fake yamabiko: -version prints, otherwise listens on
+            // the internal SOCKS port so ensure's ready-wait passes.
+            state.settings.yamabiko_bin = write_script(&dir, "fake-yamabiko",
+                &format!("#!/bin/sh
+if [ \"$1\" = \"-version\" ]; then echo \"yamabiko {version} (wire protocol 2)\"; exit 0; fi
+exec python3 -c \"import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',{})); s.listen(5); time.sleep(30)\"
+", base + 1));
+            let mut mgr = CoreManager::new(dir.clone());
+            mgr.stopped = false;
+            mgr.yamabiko_ids = vec!["n1".into()];
+            mgr.yamabiko = vec![ManagedProcess::new("yamabiko:HK")];
+            mgr.sleeping.insert("n1".into());
+            mgr.ensure_yamabiko(&state, "n1").unwrap();
+            assert_eq!(mgr.adaptive.get("n1").unwrap().current, want,
+                "version {version}");
+            assert!(mgr.yamabiko[0].running());
+            mgr.stop_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_yamabiko_configs_skips_unchanged_toml() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = mgr_dir("render-incremental");
+        let state = one_node_state(free_port());
+        let mut mgr = CoreManager::new(dir.clone());
+        mgr.render_yamabiko_configs(&state).unwrap();
+        let toml = dir.join("yamabiko").join("n1.toml");
+        let ino = std::fs::metadata(&toml).unwrap().ino();
+        mgr.render_yamabiko_configs(&state).unwrap();
+        assert_eq!(std::fs::metadata(&toml).unwrap().ino(), ino,
+            "unchanged toml must not be rewritten");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

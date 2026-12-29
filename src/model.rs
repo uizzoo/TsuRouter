@@ -299,8 +299,12 @@ pub struct RouterSettings {
     pub adaptive_busy_paths: u8,      // 0 = use each node's configured paths
     pub adaptive_idle_mins: u32,      // idle minutes before downgrade
     pub adaptive_busy_secs: u32,      // sustained busy seconds before upgrade
-    pub adaptive_busy_kbps: u32,      // busy traffic threshold KiB/s
-    pub adaptive_busy_conns: u32,     // busy connection threshold
+    pub adaptive_busy_kbps: u32,      // legacy busy threshold (kept for old state/pages)
+    pub adaptive_busy_conns: u32,     // legacy busy conns (no longer decides tiers)
+    /// Bandwidth unit for on-demand tiers: sustained rate above this
+    /// KiB/s may use a 2nd path; higher tiers scale from it
+    /// (2 MiB/s -> 3, 5 -> 4, 10 -> 5 at the 512 default).
+    pub adaptive_path_kbps: u32,
     pub adaptive_cooldown_secs: u32,  // min seconds between switches
 }
 impl RouterSettings {
@@ -339,8 +343,9 @@ impl Default for RouterSettings {
         yamabiko_port_base: 21000, auto_start_cores: true, yamabiko_idle_sleep_mins: 10,
         yamabiko_threads: 2,
         adaptive_paths: true, adaptive_idle_paths: 1, adaptive_busy_paths: 0,
-        adaptive_idle_mins: 5, adaptive_busy_secs: 30, adaptive_busy_kbps: 256,
-        adaptive_busy_conns: 4, adaptive_cooldown_secs: 120,
+        adaptive_idle_mins: 2, adaptive_busy_secs: 15, adaptive_busy_kbps: 256,
+        adaptive_busy_conns: 4, adaptive_path_kbps: 512,
+        adaptive_cooldown_secs: 30,
     } }
 }
 
@@ -427,8 +432,9 @@ impl AppState {
         if st.adaptive_idle_mins == 0 || st.adaptive_idle_mins > 1440
             || st.adaptive_busy_secs == 0 || st.adaptive_busy_secs > 3600
             || st.adaptive_cooldown_secs > 86400
-            || st.adaptive_busy_kbps == 0 || st.adaptive_busy_conns == 0 {
-            return Err("自适应 paths 参数超出范围（忙阈值不能为 0）".into());
+            || st.adaptive_busy_kbps == 0 || st.adaptive_busy_conns == 0
+            || st.adaptive_path_kbps == 0 || st.adaptive_path_kbps > 1_000_000 {
+            return Err("自适应 paths 参数超出范围（升 2 条带宽阈值须在 1-1000000 KiB/s，其余参数不能为 0）".into());
         }
         if st.yamabiko_idle_sleep_mins > 1440 {
             return Err("空闲回收分钟必须在 0-1440（0=永不休眠）".into());

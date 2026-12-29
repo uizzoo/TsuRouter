@@ -745,14 +745,17 @@ pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
         state.outbound_names().into_iter().collect();
     // Auto injection target for nodes with empty inject_groups: the main
     // select group, mirroring profile mode (panel promises "自动").
+    // Select only, by name and by fallback: auto-injecting into a
+    // url-test/fallback group (even one named PROXY) makes its health
+    // checks wake sleeping yamabiko every interval. No select group =
+    // no auto injection (inject_warnings tells the user); explicit
+    // inject_groups still land anywhere deliberately.
     let auto_group: Option<String> = ["PROXY", "Proxy", "🚀 节点选择", "节点选择"]
-        .iter().find(|c| state.groups.iter().any(|g| &g.name == *c))
+        .iter().find(|c| state.groups.iter()
+            .any(|g| &g.name == *c && g.kind == "select"))
         .map(|s| s.to_string())
         .or_else(|| state.groups.iter().find(|g| g.kind == "select")
-            .map(|g| g.name.clone()))
-        // Only url-test/fallback groups exist: inject into the first one
-        // rather than nowhere (silently unselectable nodes).
-        .or_else(|| state.groups.first().map(|g| g.name.clone()));
+            .map(|g| g.name.clone()));
     let mut groups: Vec<Value> = Vec::new();
     for g in &state.groups {
         let mut members: Vec<String> = Vec::new();
@@ -781,9 +784,15 @@ pub fn render_concord_yaml(state: &AppState) -> Result<String, String> {
         if members.is_empty() && use_providers.is_empty() {
             // Empty group: fill with proxy nodes + tsubasa nodes that are
             // not restricted to other groups (respect inject_groups).
+            // Tsubasa nodes only auto-fill select groups: filling a
+            // url-test/fallback group would wake sleeping yamabiko
+            // on every health-check interval. Explicit inject_groups
+            // naming the group (handled above) still lands there --
+            // that is the user's deliberate choice.
             members = state.proxy_nodes.iter().filter(|n| n.enabled)
                 .map(|n| n.name.clone())
                 .chain(state.tsubasa_nodes.iter().filter(|n| n.enabled
+                    && g.kind == "select"
                     && (n.inject_groups.is_empty()
                         || n.inject_groups.contains(&g.name)))
                     .map(|n| n.name.clone()))
@@ -1206,6 +1215,44 @@ mod tests {
         assert!(members("AUTO").contains(&"HK-Tsu".to_string()));
         assert!(!members("EMPTY").contains(&"HK-Tsu".to_string()), "{yaml}");
         assert!(!members("PROXY").contains(&"HK-Tsu".to_string()));
+        // Empty url-test group must not auto-fill tsubasa nodes
+        // (health checks would wake sleeping yamabiko); explicit
+        // inject_groups above still lands in AUTO deliberately.
+        st.tsubasa_nodes[0].inject_groups = vec![];
+        st.groups.push(crate::model::PolicyGroup {
+            id: "g-probe".into(), name: "PROBE".into(),
+            kind: "url-test".into(), ..Default::default() });
+        let yaml = render_concord_yaml(&st).unwrap();
+        let root = crate::profile::parse_profile_yaml(&yaml).unwrap();
+        let probe = root["proxy-groups"].as_array().unwrap().iter()
+            .find(|g| g["name"] == "PROBE").unwrap()["proxies"]
+            .as_array().unwrap().iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect::<Vec<_>>();
+        assert!(!probe.contains(&"HK-Tsu".to_string()), "{yaml}");
+        // Auto injection itself is select-only too: a main group
+        // NAMED PROXY but kind=url-test must not receive the node
+        // (its health checks would wake sleeping yamabiko); the
+        // first select group does. No select group at all = no
+        // auto injection anywhere.
+        let members_of = |st: &AppState, name: &str| {
+            let yaml = render_concord_yaml(st).unwrap();
+            let root = crate::profile::parse_profile_yaml(&yaml).unwrap();
+            root["proxy-groups"].as_array().unwrap().iter()
+                .find(|g| g["name"] == name).unwrap()["proxies"]
+                .as_array().unwrap().iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        };
+        st.groups[0].kind = "url-test".into(); // PROXY, non-select
+        st.groups.push(crate::model::PolicyGroup {
+            id: "g-manual".into(), name: "MANUAL".into(),
+            ..Default::default() });
+        assert!(!members_of(&st, "PROXY").contains(&"HK-Tsu".to_string()));
+        assert!(members_of(&st, "MANUAL").contains(&"HK-Tsu".to_string()));
+        st.groups.retain(|g| g.kind != "select");
+        assert!(!members_of(&st, "PROXY").contains(&"HK-Tsu".to_string()));
+        assert!(!members_of(&st, "PROBE").contains(&"HK-Tsu".to_string()));
     }
     #[test]
     fn explicit_tcp_transport_not_forced_to_udp_by_paths() {
