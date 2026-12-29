@@ -232,6 +232,9 @@ input,textarea,select{min-width:0;max-width:100%}
 input[type=file]{font-size:.9rem}
 label.check{align-items:flex-start}
 label.check>*{min-width:0}
+/* Generic input padding/min-height/margin would push the checkbox
+   glyph below its label text; keep it aligned with the first line. */
+label.check input{margin:.15rem 0 0;padding:0;min-height:0}
 .row{flex-wrap:wrap}
 .row>*{min-width:0}
 .row button{flex:1 1 0}
@@ -339,9 +342,12 @@ button{padding:.5rem clamp(.55rem,2.4vw,.9rem)}
   .table-scroll{overflow-x:visible}
   .table-scroll table,.table-scroll tbody,.table-scroll tr,
   .table-scroll td{display:block;width:100%;max-width:100%}
-  .table-scroll tr:first-child{display:none}
+  /* Hide the header via thead, not tr:first-child: data rows sit in an
+     auto-created tbody where the first data row is also :first-child,
+     so that selector hid the first node (empty card with one node). */
+  .table-scroll thead{display:none}
   .table-scroll tr{padding:.8rem .1rem;border-bottom:1px solid var(--border)}
-  .table-scroll tr:nth-child(2){padding-top:.2rem}
+  .table-scroll tbody tr:first-child{padding-top:.2rem}
   .table-scroll tr:last-child{border-bottom:none;padding-bottom:.2rem}
   .table-scroll td{padding:.16rem 0;border-bottom:none;line-height:1.55;
     overflow-wrap:anywhere}

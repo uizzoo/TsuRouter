@@ -163,16 +163,16 @@
             <code>systemctl restart tsurouter</code>。</p>
           <button class="primary" id="save-panel">保存面板 / controller 设置</button></div>
         <div class="card"><h3>tsubasa 全局设置</h3>
-          <label class="check"><input type="checkbox" id="set-adaptive-paths"> tsubasa 自适应 paths 分档（按忙连接/流量阈值比例：≥忙阈值满条，≥2/3 阈值 2/3 条，≥1/3 阈值 1/3 条，低于则空闲条数；如 6 条/忙15连接：15+→6、10-14→4、5-9→2、&lt;5→空闲。降档等空闲分钟、升档等忙持续秒；切换会重启该节点 yamabiko）</label>
+          <label class="check"><input type="checkbox" id="set-adaptive-paths"> 启用自适应 paths 分档</label>
+          <p class="muted">按持续带宽按需分档，连接数不决定升档：默认 &lt;512 KiB/s 用空闲条数（通常 1 条），&gt;512 KiB/s 升 2 条、&gt;2 MiB/s 升 3 条、&gt;5 MiB/s 升 4 条、&gt;10 MiB/s 继续升至忙时上限。休眠唤醒先用空闲条数，带宽持续达标再升。降档等空闲分钟（及切换冷却）、升档等忙持续秒（10 秒采样一次，实际升档约在持续秒数后 10–20 秒），降档门槛为升档门槛的 70% 防抖。升降档只经 yamabiko 热调、不断连接；旧内核不支持热调时保持当前条数并提示升级，不靠重启升降档。</p>
           <div class="grid">
             <label>空闲 paths <input id="set-adaptive-idle-paths" type="number" min="1" max="8"></label>
             <label>忙时 paths（0=用节点配置） <input id="set-adaptive-busy-paths" type="number" min="0" max="8"></label>
             <label>空闲分钟后降 <input id="set-adaptive-idle-mins" type="number" min="1" max="1440"></label>
             <label>忙持续秒后升 <input id="set-adaptive-busy-secs" type="number" min="1" max="3600"></label>
-            <label>忙流量阈值 KiB/s <input id="set-adaptive-busy-kbps" type="number" min="1"></label>
-            <label>忙连接数阈值 <input id="set-adaptive-busy-conns" type="number" min="1"></label>
+            <label>升 2 条带宽阈值 KiB/s <input id="set-adaptive-path-kbps" type="number" min="1"></label>
             <label>切换冷却秒 <input id="set-adaptive-cooldown" type="number" min="0" max="86400"></label>
-            <label>tsubasa 空闲回收分钟（0=永不休眠） <input id="set-idle-sleep" type="number" min="0" max="1440"></label>
+            <label>空闲回收分钟（关回收填 0=永不休眠） <input id="set-idle-sleep" type="number" min="0" max="1440"></label>
             <label>yamabiko 线程数（限制降 CPU，默认 2，0=不限制） <input id="set-yamabiko-threads" type="number" min="0" max="64"></label>
           </div>
           <p class="muted">保存后约 10 秒内生效，不用重启；线程数改后自动重启运行中的 yamabiko 节点生效，睡眠节点下次唤醒生效。服务器探活间隔与 FEC 在节点「编辑」里改（keepalive 默认 15s，fec.min 空=自适应）；有流量时每条路径约 0.1 秒的探测是 yamabiko 内核内部行为，不受此设置影响。</p>

@@ -299,7 +299,7 @@ async function showApp() {
       // `metrics`: one successful HTTP poll fills `metrics`, which
       // used to stop polling and freeze the UI on that single frame
       // while the WS was still down.
-      setInterval(() => { if (!wsConnected) refreshMetrics(); }, 3000);
+      setInterval(() => { if (!wsConnected && !document.hidden) refreshMetrics(); }, 3000);
       if (!metrics) renderMetricsPlaceholder();
       refreshMetrics();
     }
@@ -352,9 +352,27 @@ function validMetrics(m) {
   return true;
 }
 let wsBackoffMs = 1000;
+// Init from document.hidden: a page loaded in a background tab
+// gets no visibilitychange, and with wsPaused=false the show
+// handler never resumed the WS (permanent 3s polling).
+let wsPaused = document.hidden; // tab hidden: no live feed
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    wsPaused = true;
+    clearTimeout(wsReconnectTimer); wsReconnectTimer = null;
+    if (currentWs) { const ws = currentWs; currentWs = null; wsConnected = false; try { ws.close(); } catch {} }
+  } else if (wsPaused) {
+    wsPaused = false;
+    // Before login there is no live feed to resume: connecting
+    // here would 401-close and reconnect-loop behind the login
+    // screen. showApp() starts the feed after login.
+    if (appShown) { connectWs(); refreshMetrics(); }
+  }
+});
 let wsConnected = false; // true only once frames actually arrive
 let currentWs = null, wsReconnectTimer = null, wsStableTimer = null;
 function connectWs() {
+  if (wsPaused || document.hidden) return;
   if (currentWs && (currentWs.readyState === WebSocket.CONNECTING
       || currentWs.readyState === WebSocket.OPEN)) return;
   clearTimeout(wsReconnectTimer); wsReconnectTimer = null;
@@ -417,7 +435,7 @@ async function probeWsDisconnect() {
   const opts = { timeoutMs: 3000 };
   const [me, health] = await Promise.allSettled([
     api("/api/v1/auth/me", opts), api("/api/v1/health", opts)]);
-  if (me.status === "rejected"
+  if (appShown && me.status === "rejected"
       && (me.reason?.status === 401 || me.reason?.status === 404)) {
     location.reload(); return;
   }
@@ -513,22 +531,35 @@ function renderCores() {
   const es = cores.effectiveSettings || state?.settings || {};
   const chips = [
     `自适应 ${es.adaptivePaths === false ? "关" : "开"}`,
-    `空闲 ${es.adaptiveIdlePaths ?? 1} 条 · ${es.adaptiveIdleMins ?? 5} 分钟降`,
-    `忙时 ${es.adaptiveBusyPaths ? es.adaptiveBusyPaths + " 条" : "节点配置"} · ≥${es.adaptiveBusyKbps ?? 256} KiB/s 或 ≥${es.adaptiveBusyConns ?? 4} 连接 · ${es.adaptiveBusySecs ?? 30} 秒升`,
-    `冷却 ${es.adaptiveCooldownSecs ?? 120} 秒`,
+    `空闲 ${es.adaptiveIdlePaths ?? 1} 条 · ${es.adaptiveIdleMins ?? 2} 分钟降`,
+    `上限 ${es.adaptiveBusyPaths ? es.adaptiveBusyPaths + " 条" : "节点配置"} · >${es.adaptivePathKbps ?? 512} KiB/s 升 2 条 · ${es.adaptiveBusySecs ?? 15} 秒升`,
+    `冷却 ${es.adaptiveCooldownSecs ?? 30} 秒`,
     `回收 ${es.yamabikoIdleSleepMins ? es.yamabikoIdleSleepMins + " 分钟" : "关"}`,
   ].map(t => `<span class="chip">${esc(t)}</span>`).join("");
   const fmtNum = v => v == null ? "—" : Number(v).toLocaleString("en-US");
   const nodeBlocks = (cores.tsubasa || []).map(n => {
     const ap = n.adaptivePaths || {};
     const running = !n.sleeping && n.process?.running;
-    const count = (n.pathsDetail || []).length || ap.currentPaths || "—";
+    const detail = n.pathsDetail || [];
+    const detailCount = detail.length;
+    const activeCount = detail.filter(p => p.active && !p.dead).length;
+    const standbyCount = detail.filter(p => !p.active && !p.dead).length;
+    const deadCount = detail.filter(p => p.dead).length;
+    const synthetic = detail.some(p => p.synthetic);
+    const count = ap.currentPaths ?? "—";
+    const ago = ap.lastChangeSecsAgo == null ? "" :
+      ap.lastChangeSecsAgo < 60 ? `${ap.lastChangeSecsAgo} 秒前` :
+      ap.lastChangeSecsAgo < 3600 ? `${Math.floor(ap.lastChangeSecsAgo / 60)} 分钟前` :
+      ap.lastChangeSecsAgo < 86400 ? `${Math.floor(ap.lastChangeSecsAgo / 3600)} 小时前` :
+      `${Math.floor(ap.lastChangeSecsAgo / 86400)} 天前`;
+    const lastChange = ap.lastChangeReason
+      ? `最近变化${ago ? "（" + ago + "）" : ""}：${ap.lastChangeReason}` : "";
     const head = `<div class="path-node-head">
       <span class="dot ${n.sleeping ? "sleep" : running ? "on" : "off"}"></span>
       <span class="path-node-name">${esc(n.name)}</span>
-      ${running ? `<span class="path-count">${esc(count)} / ${esc(ap.configuredPaths ?? "—")} 条</span>` : ""}
+      ${running ? `<span class="path-count">当前 ${esc(count)} / 上限 ${esc(ap.configuredPaths ?? "—")} 条 · 目标 ${esc(ap.targetPaths ?? count)} 条${detailCount ? ` · 明细 ${esc(detailCount)}（活跃 ${esc(activeCount)} · 备用 ${esc(standbyCount)}${deadCount ? ` · 失效 ${esc(deadCount)}` : ""}${synthetic ? " · 估算" : ""}）` : ""}</span>` : ""}
       <span class="path-node-sub">${n.sleeping ? "睡眠中 · 有流量自动唤醒" : running
-        ? esc(ap.reason || "") : "未运行"}</span></div>`;
+        ? esc(ap.reason || "") : "未运行"}${lastChange ? `<br>${esc(lastChange)}` : ""}</span></div>`;
     if (!running) return `<section class="path-node">${head}</section>`;
     const list = n.pathsDetail || [];
     if (!list.length) return `<section class="path-node">${head}<p class="muted path-empty">等待 paths 数据…</p></section>`;
@@ -584,8 +615,8 @@ const FORM_FIELDS = ["rules-text", "dns-mode", "dns-ns", "dns-fallback",
   "dns-respect", "dns-ipv6", "set-tun", "set-gateway", "set-cn", "set-quic",
   "set-mode", "set-adaptive-paths", "set-adaptive-idle-paths",
   "set-adaptive-busy-paths", "set-adaptive-idle-mins",
-  "set-adaptive-busy-secs", "set-adaptive-busy-kbps",
-  "set-adaptive-busy-conns", "set-adaptive-cooldown", "set-idle-sleep",
+  "set-adaptive-busy-secs", "set-adaptive-path-kbps",
+  "set-adaptive-cooldown", "set-idle-sleep",
   "set-yamabiko-threads", "set-panel", "set-controller"];
 for (const evt of ["input", "change"]) {
   document.addEventListener(evt, e => {
@@ -634,11 +665,10 @@ function renderAll() {
   fillField("set-adaptive-paths", "checked", state.settings.adaptivePaths !== false);
   fillField("set-adaptive-idle-paths", "value", state.settings.adaptiveIdlePaths ?? 1);
   fillField("set-adaptive-busy-paths", "value", state.settings.adaptiveBusyPaths ?? 0);
-  fillField("set-adaptive-idle-mins", "value", state.settings.adaptiveIdleMins ?? 5);
-  fillField("set-adaptive-busy-secs", "value", state.settings.adaptiveBusySecs ?? 30);
-  fillField("set-adaptive-busy-kbps", "value", state.settings.adaptiveBusyKbps ?? 256);
-  fillField("set-adaptive-busy-conns", "value", state.settings.adaptiveBusyConns ?? 4);
-  fillField("set-adaptive-cooldown", "value", state.settings.adaptiveCooldownSecs ?? 120);
+  fillField("set-adaptive-idle-mins", "value", state.settings.adaptiveIdleMins ?? 2);
+  fillField("set-adaptive-busy-secs", "value", state.settings.adaptiveBusySecs ?? 15);
+  fillField("set-adaptive-path-kbps", "value", state.settings.adaptivePathKbps ?? 512);
+  fillField("set-adaptive-cooldown", "value", state.settings.adaptiveCooldownSecs ?? 30);
   fillField("set-idle-sleep", "value", state.settings.yamabikoIdleSleepMins ?? 10);
   fillField("set-yamabiko-threads", "value", state.settings.yamabikoThreads ?? 2);
   fillField("set-panel", "checked", state.settings.panelEnabled !== false);
@@ -1351,12 +1381,16 @@ $("#save-dns").onclick = async () => {
 };
 const saveSettings = async () => {
   const numIds = ["#set-adaptive-idle-paths", "#set-adaptive-busy-paths",
-    "#set-adaptive-idle-mins", "#set-adaptive-busy-secs", "#set-adaptive-busy-kbps",
-    "#set-adaptive-busy-conns", "#set-adaptive-cooldown", "#set-idle-sleep",
+    "#set-adaptive-idle-mins", "#set-adaptive-busy-secs", "#set-adaptive-path-kbps",
+    "#set-adaptive-cooldown", "#set-idle-sleep",
     "#set-yamabiko-threads"];
   if (numIds.some(id => $(id).value.trim() === ""
       || !Number.isInteger(Number($(id).value)))) {
     toast("自适应 paths / 空闲回收 / 线程数参数必须是整数，不能留空"); return;
+  }
+  const pathKbps = Number($("#set-adaptive-path-kbps").value);
+  if (pathKbps < 1 || pathKbps > 1000000) {
+    toast("升 2 条带宽阈值必须在 1-1000000 KiB/s"); return;
   }
   const threads = Number($("#set-yamabiko-threads").value);
   if (threads < 0 || threads > 64) {
@@ -1370,8 +1404,7 @@ const saveSettings = async () => {
     adaptiveBusyPaths: Number($("#set-adaptive-busy-paths").value),
     adaptiveIdleMins: Number($("#set-adaptive-idle-mins").value),
     adaptiveBusySecs: Number($("#set-adaptive-busy-secs").value),
-    adaptiveBusyKbps: Number($("#set-adaptive-busy-kbps").value),
-    adaptiveBusyConns: Number($("#set-adaptive-busy-conns").value),
+    adaptivePathKbps: Number($("#set-adaptive-path-kbps").value),
     adaptiveCooldownSecs: Number($("#set-adaptive-cooldown").value),
     yamabikoIdleSleepMins: Number($("#set-idle-sleep").value),
     yamabikoThreads: threads };
@@ -1381,8 +1414,8 @@ const saveSettings = async () => {
   const settingsFields = ["set-tun", "set-gateway", "set-cn", "set-quic",
     "set-mode", "set-adaptive-paths", "set-adaptive-idle-paths",
     "set-adaptive-busy-paths", "set-adaptive-idle-mins",
-    "set-adaptive-busy-secs", "set-adaptive-busy-kbps",
-    "set-adaptive-busy-conns", "set-adaptive-cooldown", "set-idle-sleep",
+    "set-adaptive-busy-secs", "set-adaptive-path-kbps",
+    "set-adaptive-cooldown", "set-idle-sleep",
     "set-yamabiko-threads"];
   const snap = snapshotFields(settingsFields);
   try { await api("/api/v1/settings", { method: "PUT", body: settings });
