@@ -43,6 +43,8 @@ LAN 设备 ──网关/DNS──▶ LXC: Concord TUN（规则/DNS/策略组）
 - **tsubasa 节点**：添加/编辑/删除、官方 `tsubasa://` 链接导入导出、base64
   订阅、去重更新；高级参数（paths、FEC gen/min/target/HARQ、look/obfs、
   transport auto、max-rate、hop、reorder、streams、原始 TOML 逃生口）。
+  look 的 sni 伪装域名可填空或 `auto`，由 yamabiko 自选站点（需 313.33+，
+  旧内核请填具体域名）；导出链接时 auto 不带 sni 参数。
 - **Concord 节点与订阅**：VLESS（含 REALITY/WS/gRPC/xhttp）、Trojan、SS、
   VMess、SOCKS5、HTTP 链接导入；Clash 订阅走 proxy-provider。
 - **YAML 配置文件管理**：上传/粘贴/URL 导入完整的 mihomo/Concord YAML
@@ -56,12 +58,14 @@ LAN 设备 ──网关/DNS──▶ LXC: Concord TUN（规则/DNS/策略组）
   routing-mark + strict-route；反环地址后台重解析，网络恢复后自动补齐）。
 - **自适应 paths 与空闲回收**：按持续带宽按需分档（默认 <512 KiB/s 保持
   空闲条数通常 1 条，>512 KiB/s 升 2 条、>2 MiB/s 升 3 条、>5 MiB/s 升
-  4 条、>10 MiB/s 继续升至节点上限，连接数不决定升档，降档门槛为升档的
+  4 条、>10 MiB/s 继续升至节点上限；升 2-8 条每档阈值可在系统页
+  手动填写（默认 512/2048/5120/10240/16384/24576/32768 KiB/s，
+  须严格递增），连接数不决定升档，降档门槛为升档的
   70% 防抖）。yamabiko 313+ 经 control socket 热调 paths，升降档不断
   连接、不重启进程；旧内核不支持热调时保持当前条数并提示升级。节点
   空闲回收后整进程睡眠（唤醒监听事件驱动阻塞，空闲零轮询），有流量
   自动唤醒且先用空闲条数，带宽持续达标再热调升档。全局设置在面板
-  「系统」页（启用自适应 paths 分档、升 2 条带宽阈值、空闲回收分钟，
+  「系统」页（启用自适应 paths 分档、升 2-8 条各档阈值、空闲回收分钟，
   关回收填 0）。
 - **内核一键更新**：面板「系统 → 内核」检查 Concord / yamabiko 官方
   最新版并一键更新，SHA256 校验通过才安装，版本一致不重复下载，更新
@@ -109,7 +113,7 @@ cd ~/tsurouter && git pull && bash scripts/update.sh
 ```
 
 Concord / yamabiko 内核不用重跑脚本，在面板「系统 → 内核」一键更新即可
-（yamabiko 升级后请确认 tsubasa 服务端版本兼容，310/312/313 同代互通；
+（yamabiko 升级后请确认 tsubasa 服务端版本兼容，310/312/313/314 同代互通；
 自适应 paths 热调需要 yamabiko 313+）。
 
 本地开发运行：
@@ -158,7 +162,7 @@ cargo test
    TsuRouter 的 SOCKS 适配层正是这种用法：TCP streams 与 UDP ASSOCIATE
    在设计上成立，但**必须在你的真实链路/LXC 上实测**（尤其 UDP、DNS、
    长连接与切换行为），不能只看面板能打开。
-2. tsubasa 协议代必须两端一致（如 310 与 301/300 不互通，310/312/313
+2. tsubasa 协议代必须两端一致（如 310 与 301/300 不互通，310/312/313/314
    同代互通）；面板诊断页会显示 yamabiko 版本，升级核心前先确认服务端
    版本。自适应 paths 热调需要 yamabiko 313+，旧内核保持当前条数。
 3. 非特权 LXC 能否创建 TUN、改路由取决于 PVE 宿主机配置与内核；
