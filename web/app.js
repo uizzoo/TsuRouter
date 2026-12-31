@@ -532,7 +532,7 @@ function renderCores() {
   const chips = [
     `自适应 ${es.adaptivePaths === false ? "关" : "开"}`,
     `空闲 ${es.adaptiveIdlePaths ?? 1} 条 · ${es.adaptiveIdleMins ?? 2} 分钟降`,
-    `上限 ${es.adaptiveBusyPaths ? es.adaptiveBusyPaths + " 条" : "节点配置"} · >${es.adaptivePathKbps ?? 512} KiB/s 升 2 条 · ${es.adaptiveBusySecs ?? 15} 秒升`,
+    `上限 ${es.adaptiveBusyPaths ? es.adaptiveBusyPaths + " 条" : "节点配置"} · 升档阈值 ${adaptiveTiersKbps(es).join("/")} KiB/s（2-8 条）· ${es.adaptiveBusySecs ?? 15} 秒升`,
     `冷却 ${es.adaptiveCooldownSecs ?? 30} 秒`,
     `回收 ${es.yamabikoIdleSleepMins ? es.yamabikoIdleSleepMins + " 分钟" : "关"}`,
   ].map(t => `<span class="chip">${esc(t)}</span>`).join("");
@@ -615,7 +615,9 @@ const FORM_FIELDS = ["rules-text", "dns-mode", "dns-ns", "dns-fallback",
   "dns-respect", "dns-ipv6", "set-tun", "set-gateway", "set-cn", "set-quic",
   "set-mode", "set-adaptive-paths", "set-adaptive-idle-paths",
   "set-adaptive-busy-paths", "set-adaptive-idle-mins",
-  "set-adaptive-busy-secs", "set-adaptive-path-kbps",
+  "set-adaptive-busy-secs", "set-adaptive-tier-2", "set-adaptive-tier-3",
+  "set-adaptive-tier-4", "set-adaptive-tier-5", "set-adaptive-tier-6",
+  "set-adaptive-tier-7", "set-adaptive-tier-8",
   "set-adaptive-cooldown", "set-idle-sleep",
   "set-yamabiko-threads", "set-panel", "set-controller"];
 for (const evt of ["input", "change"]) {
@@ -648,6 +650,14 @@ function clearDirtyIfUnchanged(ids, snap) {
     if (cur === snap[id]) delete el.dataset.dirty;
   }
 }
+// Per-tier thresholds (2..8 paths); pre-tier settings derive
+// from the legacy 2-path value at the original ratios.
+function adaptiveTiersKbps(settings) {
+  const t = settings?.adaptivePathTiersKbps;
+  if (Array.isArray(t) && t.length === 7) return t;
+  const base = settings?.adaptivePathKbps ?? 512;
+  return [1, 4, 10, 20, 32, 48, 64].map(r => base * r);
+}
 function renderAll() {
   if (!state) return;
   renderNodes(); renderGroups(); renderSubs(); renderProfiles();
@@ -667,7 +677,9 @@ function renderAll() {
   fillField("set-adaptive-busy-paths", "value", state.settings.adaptiveBusyPaths ?? 0);
   fillField("set-adaptive-idle-mins", "value", state.settings.adaptiveIdleMins ?? 2);
   fillField("set-adaptive-busy-secs", "value", state.settings.adaptiveBusySecs ?? 15);
-  fillField("set-adaptive-path-kbps", "value", state.settings.adaptivePathKbps ?? 512);
+  const tiers = adaptiveTiersKbps(state.settings);
+  for (let n = 2; n <= 8; n++)
+    fillField(`set-adaptive-tier-${n}`, "value", tiers[n - 2]);
   fillField("set-adaptive-cooldown", "value", state.settings.adaptiveCooldownSecs ?? 30);
   fillField("set-idle-sleep", "value", state.settings.yamabikoIdleSleepMins ?? 10);
   fillField("set-yamabiko-threads", "value", state.settings.yamabikoThreads ?? 2);
@@ -831,7 +843,7 @@ function editTsubasa(id) {
       ${fld("密码（留空=不改）", `<input name="password" type="password" placeholder="••••••••" autocomplete="new-password">`)}
       ${fld("transport", sel("transport", n.transport, ["udp", "tcp", "faketcp", "faketcp-auto", "auto"]))}
       ${fld("look", sel("look", n.look, ["", "quic", "tls"]))}
-      ${fld("sni 伪装域名", inp("sni", n.sni))}
+      ${fld("sni 伪装域名（空/auto=yamabiko 自选，需 313.33+）", inp("sni", n.sni, 'placeholder="auto"'))}
       ${fld("obfs 前缀", sel("obfsPrefix", n.obfsPrefix, ["", "tls", "none"]))}
       ${fld("via 中继", inp("via", n.via))}
       ${fld("内层 IP tun-addr（空=默认）", inp("ip", n.ip))}
@@ -936,7 +948,8 @@ function editTsubasa(id) {
     // Mirror the link parser's compatibility rules: the PUT path does
     // not re-validate them, and yamabiko rejects these combinations.
     const transport = q("transport").value, look = q("look").value;
-    if (look && !q("sni").value.trim()) return fail(`look=${look} 需要 sni 伪装域名`);
+    // Empty/auto sni is fine: yamabiko 313.33+ chooses the look
+    // site itself (older kernels need a site filled in).
     if (look === "quic" && !["udp", "faketcp-auto", "auto"].includes(transport))
       return fail(`look=quic 与 transport=${transport} 不兼容`);
     if (look === "tls" && !["tcp", "faketcp", "auto"].includes(transport))
@@ -966,7 +979,7 @@ function editTsubasa(id) {
       rawToml: q("rawToml").value.trim() || null, extra };
     const body = { ...n, name: q("name").value.trim(), server: q("server").value.trim(),
       password: q("password").value, // "" = keep existing (server-side)
-      transport, look, sni: q("sni").value.trim(),
+      transport, look, sni: q("sni").value.trim().toLowerCase() === "auto" ? "" : q("sni").value.trim(),
       // look replaces obfs and prefix=none means obfs off (link-parser
       // semantics); normalise so render/export stay consistent.
       obfs: q("obfs").checked && !look && q("obfsPrefix").value !== "none",
@@ -1321,7 +1334,7 @@ $("#add-tsubasa").onclick = async () => {
   const password = prompt("密码"); if (password == null) return;
   try {
     await api("/api/v1/tsubasa/nodes", { method: "POST",
-      body: { name, server, password, transport: "udp", look: "quic", sni: "www.bing.com" } });
+      body: { name, server, password, transport: "udp", look: "quic", sni: "" } });
     toast("已添加"); refreshState();
   } catch (e) { toast(e.message); }
 };
@@ -1380,17 +1393,25 @@ $("#save-dns").onclick = async () => {
   catch (e) { toast(e.message); }
 };
 const saveSettings = async () => {
+  const tierIds = [2, 3, 4, 5, 6, 7, 8].map(n => `#set-adaptive-tier-${n}`);
   const numIds = ["#set-adaptive-idle-paths", "#set-adaptive-busy-paths",
-    "#set-adaptive-idle-mins", "#set-adaptive-busy-secs", "#set-adaptive-path-kbps",
+    "#set-adaptive-idle-mins", "#set-adaptive-busy-secs", ...tierIds,
     "#set-adaptive-cooldown", "#set-idle-sleep",
     "#set-yamabiko-threads"];
+  // Tier fields live in a folded group: open it on a tier error
+  // so the offending field is visible, not just the toast.
+  const openTiers = () => { const f = $("#fold-tiers"); if (f) f.open = true; };
   if (numIds.some(id => $(id).value.trim() === ""
       || !Number.isInteger(Number($(id).value)))) {
+    if (tierIds.some(id => $(id).value.trim() === ""
+        || !Number.isInteger(Number($(id).value)))) openTiers();
     toast("自适应 paths / 空闲回收 / 线程数参数必须是整数，不能留空"); return;
   }
-  const pathKbps = Number($("#set-adaptive-path-kbps").value);
-  if (pathKbps < 1 || pathKbps > 1000000) {
-    toast("升 2 条带宽阈值必须在 1-1000000 KiB/s"); return;
+  const tiers = tierIds.map(id => Number($(id).value));
+  if (tiers.some(v => v < 1 || v > 100000000)
+      || tiers.some((v, i) => i > 0 && v <= tiers[i - 1])) {
+    openTiers();
+    toast("升档阈值每档须在 1-100000000 KiB/s 且严格递增（升 2 条 < 升 3 条 < … < 升 8 条）"); return;
   }
   const threads = Number($("#set-yamabiko-threads").value);
   if (threads < 0 || threads > 64) {
@@ -1404,7 +1425,7 @@ const saveSettings = async () => {
     adaptiveBusyPaths: Number($("#set-adaptive-busy-paths").value),
     adaptiveIdleMins: Number($("#set-adaptive-idle-mins").value),
     adaptiveBusySecs: Number($("#set-adaptive-busy-secs").value),
-    adaptivePathKbps: Number($("#set-adaptive-path-kbps").value),
+    adaptivePathKbps: tiers[0], adaptivePathTiersKbps: tiers,
     adaptiveCooldownSecs: Number($("#set-adaptive-cooldown").value),
     yamabikoIdleSleepMins: Number($("#set-idle-sleep").value),
     yamabikoThreads: threads };
@@ -1414,7 +1435,9 @@ const saveSettings = async () => {
   const settingsFields = ["set-tun", "set-gateway", "set-cn", "set-quic",
     "set-mode", "set-adaptive-paths", "set-adaptive-idle-paths",
     "set-adaptive-busy-paths", "set-adaptive-idle-mins",
-    "set-adaptive-busy-secs", "set-adaptive-path-kbps",
+    "set-adaptive-busy-secs", "set-adaptive-tier-2", "set-adaptive-tier-3",
+  "set-adaptive-tier-4", "set-adaptive-tier-5", "set-adaptive-tier-6",
+  "set-adaptive-tier-7", "set-adaptive-tier-8",
     "set-adaptive-cooldown", "set-idle-sleep",
     "set-yamabiko-threads"];
   const snap = snapshotFields(settingsFields);
