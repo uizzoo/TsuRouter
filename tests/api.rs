@@ -149,3 +149,78 @@ tsubasa://pw@main.example:15300?look=quic&sni=www.bing.com#HK-Tsu
     assert!(state.contains("HK-Tsu"), "{state}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn settings_empty_tiers_array_keeps_custom_thresholds() {
+    // Regression: PUT settings with adaptivePathTiersKbps=[] and
+    // no adaptivePathKbps used to persist [] + the serde-default
+    // 512 unit, wiping saved per-tier thresholds. Empty means
+    // pre-tier/missing and must keep the saved values.
+    let dir = std::env::temp_dir()
+        .join(format!("tsurouter-test-tiers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).unwrap();
+    let app = App::new(store);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    std::thread::spawn(move || { let _ = serve(app, &format!("127.0.0.1:{port}")); });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(http(port, "POST", "/api/v1/auth/setup", None,
+        Some(r#"{"password":"test-password-123"}"#)).0, 200);
+    let (_, body) = http(port, "POST", "/api/v1/auth/login", None,
+        Some(r#"{"password":"test-password-123"}"#));
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = v["token"].as_str().unwrap().to_string();
+    let settings = |port| -> serde_json::Value {
+        let (_, body) = http(port, "GET", "/api/v1/state", Some(&token), None);
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["settings"].clone()
+    };
+    let mut s = settings(port);
+    s["adaptivePathKbps"] = serde_json::json!(100);
+    s["adaptivePathTiersKbps"] = serde_json::json!([100, 200, 300, 400, 500, 600, 700]);
+    assert_eq!(http(port, "PUT", "/api/v1/settings", Some(&token),
+        Some(&s.to_string())).0, 200);
+    // Empty array + no unit: keep custom tiers.
+    let mut s = settings(port);
+    s["adaptivePathTiersKbps"] = serde_json::json!([]);
+    s.as_object_mut().unwrap().remove("adaptivePathKbps");
+    assert_eq!(http(port, "PUT", "/api/v1/settings", Some(&token),
+        Some(&s.to_string())).0, 200);
+    let s = settings(port);
+    assert_eq!(s["adaptivePathKbps"], 100, "{s}");
+    assert_eq!(s["adaptivePathTiersKbps"],
+        serde_json::json!([100, 200, 300, 400, 500, 600, 700]), "{s}");
+    // Old cached page shape: no tiers field at all, unit unchanged
+    // (it only ever knew the 2-path value) -- keep custom tiers.
+    let mut s = settings(port);
+    s.as_object_mut().unwrap().remove("adaptivePathTiersKbps");
+    assert_eq!(http(port, "PUT", "/api/v1/settings", Some(&token),
+        Some(&s.to_string())).0, 200);
+    let s = settings(port);
+    assert_eq!(s["adaptivePathTiersKbps"],
+        serde_json::json!([100, 200, 300, 400, 500, 600, 700]), "{s}");
+    // Invalid legacy unit must reject, not clamp-derive: 0 used to
+    // become tiers 1/4/10... and pin paths at the cap.
+    for unit in [0, 2_000_000] {
+        let mut s = settings(port);
+        s["adaptivePathTiersKbps"] = serde_json::json!([]);
+        s["adaptivePathKbps"] = serde_json::json!(unit);
+        assert_eq!(http(port, "PUT", "/api/v1/settings", Some(&token),
+            Some(&s.to_string())).0, 400, "unit {unit}");
+    }
+    let s = settings(port);
+    assert_eq!(s["adaptivePathKbps"], 100, "{s}");
+    assert_eq!(s["adaptivePathTiersKbps"],
+        serde_json::json!([100, 200, 300, 400, 500, 600, 700]), "{s}");
+    // Empty array + changed unit: old-page semantics, derive ratios.
+    let mut s = settings(port);
+    s["adaptivePathTiersKbps"] = serde_json::json!([]);
+    s["adaptivePathKbps"] = serde_json::json!(768);
+    assert_eq!(http(port, "PUT", "/api/v1/settings", Some(&token),
+        Some(&s.to_string())).0, 200);
+    let s = settings(port);
+    assert_eq!(s["adaptivePathTiersKbps"],
+        serde_json::json!([768, 3072, 7680, 15360, 24576, 36864, 49152]), "{s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
