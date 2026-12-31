@@ -1207,6 +1207,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             let mut node: TsubasaNode = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
             normalize_groups(&mut node.inject_groups);
+            crate::tsubasa::normalize_sni(&mut node.sni);
             if node.id.is_empty() { node.id = new_id("tsu"); }
             // Validate by round-tripping through the link parser when possible.
             if !node.server.is_empty() {
@@ -1221,6 +1222,7 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             let mut node: TsubasaNode = serde_json::from_value(body.clone())
                 .map_err(|e| bad(e.to_string()))?;
             normalize_groups(&mut node.inject_groups);
+            crate::tsubasa::normalize_sni(&mut node.sni);
             app.store.update(|s| {
                 let slot = s.tsubasa_nodes.iter_mut().find(|n| n.id == *id)
                     .ok_or_else(|| "节点不存在".to_string())?;
@@ -1593,10 +1595,45 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             if body.get("yamabikoThreads").is_none() {
                 settings.yamabiko_threads = state.settings.yamabiko_threads;
             }
-            // Same for the on-demand tier unit: an old cached page
-            // must not reset a saved value to the 512 default.
-            if body.get("adaptivePathKbps").is_none() {
-                settings.adaptive_path_kbps = state.settings.adaptive_path_kbps;
+            // Per-tier thresholds: a new page sends all seven; an
+            // old cached page sends only the 2-path unit, which
+            // under the old semantics scaled every tier, so derive
+            // the rest at the original ratios (unchanged unit =
+            // keep the saved per-tier values). Neither field =
+            // keep current, never reset to defaults. An empty
+            // array means the same as missing (pre-tier state
+            // shape): accepting it literally persisted [] with
+            // the serde-default 512 unit and wiped custom tiers.
+            let tiers_missing = match body.get("adaptivePathTiersKbps") {
+                None => true,
+                Some(v) => v.as_array().map(|a| a.is_empty())
+                    .unwrap_or(false),
+            };
+            if tiers_missing {
+                if body.get("adaptivePathKbps").is_none()
+                    || settings.adaptive_path_kbps
+                        == state.settings.adaptive_path_kbps {
+                    // Effective tiers, not the raw list: a state
+                    // that somehow skipped sanitize (empty/invalid
+                    // list) must not persist that shape back.
+                    settings.adaptive_path_tiers_kbps =
+                        state.settings.adaptive_tiers_kbps();
+                } else if settings.adaptive_path_kbps == 0
+                    || settings.adaptive_path_kbps > 1_000_000 {
+                    // derive() clamps for legacy-state repair; a
+                    // live save must reject instead (pre-tier
+                    // behaviour): unit 0 silently became tiers
+                    // 1/4/10... KiB/s and paths pinned at the cap.
+                    return Err(bad(
+                        "升 2 条带宽阈值须在 1-1000000 KiB/s"));
+                } else {
+                    settings.adaptive_path_tiers_kbps =
+                        crate::model::derive_adaptive_path_tiers_kbps(
+                            settings.adaptive_path_kbps);
+                }
+            }
+            if let Some(first) = settings.adaptive_path_tiers_kbps.first() {
+                settings.adaptive_path_kbps = (*first).min(1_000_000);
             }
             // Core bin paths are managed by the core updater, never by
             // the settings form: a page loaded before a core update
@@ -1623,6 +1660,8 @@ fn api(app: &Arc<App>, req: &Request, state: &AppState, role: &str) -> ApiResult
             normalized.adaptive_busy_kbps = state.settings.adaptive_busy_kbps;
             normalized.adaptive_busy_conns = state.settings.adaptive_busy_conns;
             normalized.adaptive_path_kbps = state.settings.adaptive_path_kbps;
+            normalized.adaptive_path_tiers_kbps =
+                state.settings.adaptive_path_tiers_kbps.clone();
             normalized.adaptive_cooldown_secs = state.settings.adaptive_cooldown_secs;
             normalized.yamabiko_idle_sleep_mins = state.settings.yamabiko_idle_sleep_mins;
             normalized.yamabiko_threads = state.settings.yamabiko_threads;

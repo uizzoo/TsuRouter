@@ -183,24 +183,22 @@ pub struct AdaptiveCfg {
     pub busy_paths: u8, // resolved cap (0 in settings = node paths)
     pub idle_secs: u64,
     pub busy_secs: u64,
-    /// On-demand tier unit: sustained rate above this may use a
-    /// 2nd path; higher tiers scale from it (see tier_threshold).
-    pub path_bps: u64,
+    /// Per-tier sustained-rate thresholds in B/s for 2..=8 paths.
+    pub tier_bps: [u64; 7],
     pub cooldown_secs: u64,
 }
 impl Default for AdaptiveCfg {
     fn default() -> Self { Self { idle_paths: 1, busy_paths: 4, idle_secs: 120,
-        busy_secs: 15, path_bps: 512 * 1024, cooldown_secs: 30 } }
+        busy_secs: 15,
+        tier_bps: [512, 2048, 5120, 10240, 16384, 24576, 32768]
+            .map(|k| k * 1024),
+        cooldown_secs: 30 } }
 }
 /// Sustained rate needed to justify `paths` paths (paths >= 2),
-/// scaled from the tier unit. At the 512 KiB/s default:
-/// 2 -> 512 KiB/s, 3 -> 2 MiB/s, 4 -> 5 MiB/s, 5 -> 10 MiB/s,
-/// 6 -> 16, 7 -> 24, 8 -> 32 MiB/s. Daily chat/web stays on one
-/// path; only real downloads/video pull up more.
+/// from the independently configured per-tier thresholds.
 fn tier_threshold(cfg: &AdaptiveCfg, paths: u8) -> u64 {
-    const MULT: [u64; 7] = [1, 4, 10, 20, 32, 48, 64];
-    let i = (paths.saturating_sub(2) as usize).min(MULT.len() - 1);
-    cfg.path_bps.max(1).saturating_mul(MULT[i])
+    let i = (paths.saturating_sub(2) as usize).min(cfg.tier_bps.len() - 1);
+    cfg.tier_bps[i].max(1)
 }
 /// On-demand path target from sustained rate alone. `current`
 /// applies hysteresis: dropping below the current tier requires
@@ -2153,7 +2151,8 @@ impl CoreManager {
                 idle_paths: st.adaptive_idle_paths, busy_paths: configured,
                 idle_secs: st.adaptive_idle_mins as u64 * 60,
                 busy_secs: st.adaptive_busy_secs as u64,
-                path_bps: st.adaptive_path_kbps as u64 * 1024,
+                tier_bps: std::array::from_fn(|i| st.adaptive_tiers_kbps()[i]
+                    as u64 * 1024),
                 cooldown_secs: st.adaptive_cooldown_secs as u64,
             };
             // Idle reclaim supersedes adaptive paths.
@@ -2524,6 +2523,7 @@ impl CoreManager {
                 "adaptiveBusyKbps": st.adaptive_busy_kbps,
                 "adaptiveBusyConns": st.adaptive_busy_conns,
                 "adaptivePathKbps": st.adaptive_path_kbps,
+                "adaptivePathTiersKbps": st.adaptive_tiers_kbps(),
                 "adaptiveCooldownSecs": st.adaptive_cooldown_secs,
                 "yamabikoIdleSleepMins": st.yamabiko_idle_sleep_mins },
             "concordVersion": concord_version,
@@ -3026,7 +3026,7 @@ pub fn diagnostics(state: &AppState) -> Value {
         "yamabikoBin": state.settings.yamabiko_bin,
         "yamabikoExists": std::path::Path::new(&state.settings.yamabiko_bin).exists(),
         "yamabikoVersion": core_version(&state.settings.yamabiko_bin),
-        "protocolNote": "yamabiko 310/312/313 同代互通（313 客户端可连 310/312 服务端，新功能需服务端也升 313）；面板显示 yamabiko -version 供核对",
+        "protocolNote": "yamabiko 310/312/313/314 同代互通（新客户端可连旧服务端，新功能需服务端也升新版）；面板显示 yamabiko -version 供核对",
         "memTotalKb": read("/proc/meminfo").lines().next().unwrap_or("").to_string(),
         "uptimeSecs": read("/proc/uptime").split_whitespace().next()
             .and_then(|s| s.parse::<f64>().ok()).map(|v| v as u64),
@@ -3320,7 +3320,7 @@ mod adaptive_tests {
         // (protected=true); that must defer at most one tick, not
         // silently add 60s past the displayed idle deadline.
         let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 4,
-            idle_secs: 120, busy_secs: 5, path_bps: 512 * 1024,
+            idle_secs: 120, busy_secs: 5, tier_bps: AdaptiveCfg::default().tier_bps,
             cooldown_secs: 30 };
         let mut ad = AdaptivePaths::new(4);
         let t = t0();
@@ -3379,6 +3379,15 @@ mod adaptive_tests {
         assert_eq!(desired_paths(&cfg4, 40 * 1024 * kib, 1), 4);
         assert_eq!(desired_paths(&cfg, 400 * kib, 2), 2);
         assert_eq!(desired_paths(&cfg, 300 * kib, 2), 1);
+        // Independently configured tiers are honoured as-is.
+        let cfg_custom = AdaptiveCfg { tier_bps:
+            [100, 200, 300, 400, 500, 600, 700].map(|k| k * 1024), ..cfg };
+        assert_eq!(desired_paths(&cfg_custom, 150 * kib, 1), 2);
+        assert_eq!(desired_paths(&cfg_custom, 250 * kib, 1), 3);
+        assert_eq!(desired_paths(&cfg_custom, 750 * kib, 1), 8);
+        // Hysteresis: 70% of the custom 3-path threshold (200).
+        assert_eq!(desired_paths(&cfg_custom, 150 * kib, 3), 3);
+        assert_eq!(desired_paths(&cfg_custom, 130 * kib, 3), 2);
         // Idle floor above 1 respected.
         let cfg_idle2 = AdaptiveCfg { idle_paths: 2, ..cfg };
         assert_eq!(desired_paths(&cfg_idle2, 0, 2), 2);
@@ -3465,7 +3474,7 @@ mod adaptive_tests {
         // the 32 KiB/s meaningful-rate floor the desired tier is
         // idle regardless of connection count, indefinitely.
         let cfg = AdaptiveCfg { idle_paths: 1, busy_paths: 4,
-            idle_secs: 120, busy_secs: 5, path_bps: 512 * 1024,
+            idle_secs: 120, busy_secs: 5, tier_bps: AdaptiveCfg::default().tier_bps,
             cooldown_secs: 30 };
         let mut ad = AdaptivePaths::new(4);
         ad.current = 1;

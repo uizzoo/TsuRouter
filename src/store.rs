@@ -52,6 +52,17 @@ fn sanitize_legacy_mode(state: &mut AppState, repair_manual: bool) {
     st.adaptive_busy_conns = st.adaptive_busy_conns.min(1_000_000);
     if st.adaptive_path_kbps == 0 { st.adaptive_path_kbps = 512; }
     st.adaptive_path_kbps = st.adaptive_path_kbps.min(1_000_000);
+    // Pre-tier state: derive every tier from the saved 2-path
+    // threshold at the original ratios, then persist on next save.
+    // A malformed/hand-edited tier list is repaired the same way
+    // rather than freezing every panel write.
+    if !crate::model::valid_adaptive_path_tiers_kbps(
+        &st.adaptive_path_tiers_kbps) {
+        st.adaptive_path_tiers_kbps =
+            crate::model::derive_adaptive_path_tiers_kbps(
+                st.adaptive_path_kbps);
+    }
+    st.adaptive_path_kbps = st.adaptive_path_tiers_kbps[0].min(1_000_000);
     st.yamabiko_idle_sleep_mins = st.yamabiko_idle_sleep_mins.min(1440);
     // 0 = unlimited is a deliberate setting; only clamp above the cap.
     st.yamabiko_threads = st.yamabiko_threads.min(64);
@@ -97,8 +108,8 @@ fn sanitize_legacy_mode(state: &mut AppState, repair_manual: bool) {
 /// rejects, so an old state.json cannot freeze every panel write:
 /// look without sni, look/obfs/via conflicts, duplicate names,
 /// dangling group/rule/provider references, unusable enabled
-/// nodes, broken DNS fields. Repairs are conservative (fill the
-/// parser's default sni, disable unusable nodes, drop dangling
+/// nodes, broken DNS fields. Repairs are conservative (disable
+/// unusable nodes, drop dangling
 /// references) and idempotent. Manual-section repairs only run
 /// when no profile is active (dormant manual config is untouched
 /// while a YAML profile renders).
@@ -115,9 +126,9 @@ fn repair_legacy_refs(state: &mut AppState, repair_manual: bool) {
         }
         n.look = n.look.to_lowercase();
         if !["", "quic", "tls"].contains(&n.look.as_str()) { n.look.clear(); }
-        if !n.look.is_empty() && n.sni.is_empty() {
-            n.sni = "www.bing.com".into();
-        }
+        // Empty sni is valid now (yamabiko chooses); "auto" is
+        // normalised to empty so render omits look-name.
+        crate::tsubasa::normalize_sni(&mut n.sni);
         if !n.look.is_empty() && n.obfs {
             n.obfs = false; n.obfs_prefix.clear();
         }
@@ -381,6 +392,11 @@ fn collect_validation_errors(state: &AppState)
         || st.adaptive_busy_kbps == 0 || st.adaptive_busy_conns == 0
         || st.adaptive_path_kbps == 0 || st.adaptive_path_kbps > 1_000_000 {
         errs.insert("adaptive-params".into());
+    }
+    if !st.adaptive_path_tiers_kbps.is_empty()
+        && !crate::model::valid_adaptive_path_tiers_kbps(
+            &st.adaptive_path_tiers_kbps) {
+        errs.insert("adaptive-path-tiers".into());
     }
     if st.yamabiko_idle_sleep_mins > 1440 { errs.insert("idle-sleep".into()); }
     if st.yamabiko_threads > 64 { errs.insert("threads".into()); }
@@ -1225,7 +1241,7 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let st = store.snapshot();
         assert!(st.validate().is_ok(), "{:?}", st.validate());
-        assert_eq!(st.tsubasa_nodes[0].sni, "www.bing.com");
+        assert_eq!(st.tsubasa_nodes[0].sni, ""); // auto, not filled
         assert_eq!(st.tsubasa_nodes[0].transport, "udp");
         assert!(!st.tsubasa_nodes[1].enabled);
         // Unrelated write works.

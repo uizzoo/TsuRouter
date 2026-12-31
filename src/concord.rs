@@ -972,7 +972,13 @@ pub fn render_yamabiko_toml(node: &TsubasaNode, ep: &TsubasaEndpoint) -> String 
     out.push_str(&format!("metrics = \"127.0.0.1:{}\"\n", ep.metrics_port));
     out.push_str(&format!("transport = {}\n", yaml_str(transport)));
     if !node.look.is_empty() {
-        out.push_str(&format!("look = {}\nlook-name = {}\n", yaml_str(&node.look), yaml_str(&node.sni)));
+        out.push_str(&format!("look = {}\n", yaml_str(&node.look)));
+        // Empty/"auto" sni: omit look-name, yamabiko 313.33+
+        // chooses the site (writing "auto" would be a hostname).
+        let sni = node.sni.trim();
+        if !sni.is_empty() && !sni.eq_ignore_ascii_case("auto") {
+            out.push_str(&format!("look-name = {}\n", yaml_str(sni)));
+        }
     }
     if let Some(v) = a.mtu { out.push_str(&format!("mtu = {v}\n")); }
     if let Some(v) = a.tun_mtu { out.push_str(&format!("tun-mtu = {v}\n")); }
@@ -1177,6 +1183,22 @@ mod tests {
         // yamabiko refuses several paths on the auto transport.
         assert!(toml.contains("transport = \"udp\""), "{toml}");
         assert!(!toml.contains("faketcp-auto"), "{toml}");
+    }
+    #[test]
+    fn yamabiko_auto_sni_omits_look_name() {
+        // Empty and "auto" sni both render without look-name
+        // (yamabiko 313.33+ chooses); a real site is written.
+        let st = state_with_tsubasa();
+        let eps = tsubasa_endpoints(&st);
+        let mut n = st.tsubasa_nodes[0].clone();
+        assert!(render_yamabiko_toml(&n, &eps[0])
+            .contains("look-name = \"www.bing.com\""));
+        for sni in ["", "auto", "AUTO"] {
+            n.sni = sni.into();
+            let toml = render_yamabiko_toml(&n, &eps[0]);
+            assert!(toml.contains("look = \"quic\""), "{toml}");
+            assert!(!toml.contains("look-name"), "{toml}");
+        }
     }
     #[test]
     fn rules_private_direct_first() {

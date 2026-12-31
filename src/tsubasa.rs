@@ -15,6 +15,22 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", buf.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+/// Canonical sni: "" means yamabiko chooses the look site itself
+/// (313.33+: look-name left out; each path picks one of sixteen
+/// sites and moves on where a network cuts it off). "auto" is
+/// accepted as user input everywhere and normalised to "" --
+/// yamabiko itself would treat look-name="auto" as a hostname.
+pub fn normalize_sni(sni: &mut String) {
+    let t = sni.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        sni.clear();
+    } else {
+        // Hostnames are case-insensitive; store the canonical
+        // lowercase form so dedupe/export/render agree.
+        *sni = t.to_ascii_lowercase();
+    }
+}
+
 fn pct(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>()
         .replace('+', "%20")
@@ -72,7 +88,7 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, String> {
             n.look = if n.obfs_prefix == "quic" { "quic".into() } else { "tls".into() };
         }
         n.obfs_prefix = String::new();
-        if n.sni.is_empty() { n.sni = "www.bing.com".into(); }
+        // No sni: yamabiko chooses the look site (313.33+).
     }
     // hop=<port>-<port> is a port-hopping range some scripts emit;
     // yamabiko's hop is a duration ("10m"), so keep the range aside.
@@ -85,12 +101,13 @@ pub fn parse_tsubasa_uri(raw: &str) -> Result<TsubasaNode, String> {
         }
     }
     n.obfs = !n.obfs_prefix.is_empty() && n.obfs_prefix != "none";
+    normalize_sni(&mut n.sni);
     validate_tsubasa_node(&n)?;
     Ok(n)
 }
 
-/// Combination rules yamabiko enforces at spawn time (look needs
-/// sni, look x transport compatibility, look x obfs, via x tcp,
+/// Combination rules yamabiko enforces at spawn time (look x
+/// transport compatibility, look x obfs, via x tcp,
 /// obfs prefix, advanced ranges). Shared by link parsing, panel
 /// POST/PUT and AppState validation so an edit cannot save a node
 /// that only fails when yamabiko starts.
@@ -109,9 +126,9 @@ pub fn validate_tsubasa_node(n: &TsubasaNode) -> Result<(), String> {
     match n.look.as_str() {
         "" => {}
         "quic" | "tls" => {
-            if n.sni.is_empty() {
-                return Err(format!("look={} 需要 sni 伪装域名", n.look));
-            }
+            // sni may be empty/"auto": yamabiko 313.33+ chooses
+            // the look site itself. Older kernels need a site;
+            // that surfaces as a spawn error, panel hints upgrade.
             let ok = match n.look.as_str() {
                 "quic" => ["udp", "faketcp-auto", "auto"]
                     .contains(&n.transport.as_str()),
@@ -173,7 +190,10 @@ pub fn tsubasa_uri(n: &TsubasaNode) -> String {
     if n.transport == "auto" { q.push(("x-transport".into(), "auto".into())); }
     else if n.transport != "udp" { q.push(("transport".into(), n.transport.clone())); }
     if n.obfs { q.push(("obfs".into(), if n.obfs_prefix.is_empty() { "tls".into() } else { n.obfs_prefix.clone() })); }
-    if !n.sni.is_empty() { q.push(("sni".into(), n.sni.clone())); }
+    // Empty/"auto" sni exports as no sni param (official auto form).
+    if !n.sni.trim().is_empty() && !n.sni.trim().eq_ignore_ascii_case("auto") {
+        q.push(("sni".into(), n.sni.trim().to_string()));
+    }
     if !n.look.is_empty() { q.push(("look".into(), n.look.clone())); }
     if !n.via.is_empty() { q.push(("via".into(), n.via.clone())); }
     if !n.ip.is_empty() { q.push(("ip".into(), n.ip.clone())); }
@@ -450,7 +470,7 @@ mod tests {
         let n = parse_tsubasa_uri(
             "tsubasa://pw@203.0.113.8:15300?obfs=quic&hop=15000-15999#HK").unwrap();
         assert_eq!(n.look, "quic");
-        assert_eq!(n.sni, "www.bing.com");
+        assert_eq!(n.sni, ""); // auto: yamabiko chooses
         assert!(!n.obfs);
         assert_eq!(n.advanced.hop, None);
         assert_eq!(n.advanced.extra.get("hop-ports").map(|s| s.as_str()),
@@ -464,7 +484,29 @@ mod tests {
     }
     #[test]
     fn look_validation() {
-        assert!(parse_tsubasa_uri("tsubasa://pw@s:1?look=quic#x").is_err()); // no sni
+        // Empty/auto sni: yamabiko 313.33+ chooses the look site.
+        let n = parse_tsubasa_uri("tsubasa://pw@s:1?look=quic#x").unwrap();
+        assert_eq!(n.sni, "");
+        assert!(!tsubasa_uri(&n).contains("sni="));
+        let n = parse_tsubasa_uri("tsubasa://pw@s:1?look=tls&transport=tcp&sni=auto#x").unwrap();
+        assert_eq!(n.sni, "");
+        assert!(!tsubasa_uri(&n).contains("sni="));
+        let n = parse_tsubasa_uri("tsubasa://pw@s:1?look=quic&sni=AUTO#x").unwrap();
+        assert_eq!(n.sni, "");
+        // SNI hostnames canonicalise to lowercase, and re-import
+        // dedupes case/auto variants instead of duplicating.
+        let n = parse_tsubasa_uri("tsubasa://pw@s:1?look=quic&sni=WWW.BING.COM#x").unwrap();
+        assert_eq!(n.sni, "www.bing.com");
+        let mut st = AppState::default();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![n], "manual"), (1, 0));
+        let n = parse_tsubasa_uri("tsubasa://pw@s:1?look=quic&sni=Www.Bing.Com#x").unwrap();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![n], "manual"), (0, 1));
+        assert_eq!(st.tsubasa_nodes.len(), 1);
+        // Stored pre-normalisation "AUTO" dedupes against auto.
+        st.tsubasa_nodes[0].sni = "AUTO".into();
+        let n = parse_tsubasa_uri("tsubasa://pw@s:1?look=quic#x").unwrap();
+        assert_eq!(import_tsubasa_nodes(&mut st, vec![n], "manual"), (0, 1));
+        assert_eq!(st.tsubasa_nodes.len(), 1);
         assert!(parse_tsubasa_uri("tsubasa://pw@s:1?look=quic&sni=a.com&obfs=tls#x").is_err());
         assert!(parse_tsubasa_uri("tsubasa://pw@s:1?transport=tcp&look=quic&sni=a.com#x").is_err());
         assert!(parse_tsubasa_uri("tsubasa://pw@s:1?transport=tcp&via=chain#x").is_err());

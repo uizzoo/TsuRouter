@@ -127,8 +127,18 @@ impl Default for TsubasaNode {
 }
 impl TsubasaNode {
     pub fn dedupe_key(&self) -> String {
+        // Canonical sni: stored nodes may predate normalisation
+        // (disabled drafts, restored backups), so "AUTO" /
+        // "WWW.BING.COM" must dedupe against "" / "www.bing.com"
+        // instead of importing as a duplicate node.
+        let sni = self.sni.trim();
+        let sni = if sni.eq_ignore_ascii_case("auto") {
+            String::new()
+        } else {
+            sni.to_ascii_lowercase()
+        };
         format!("{}|{}|{}|{}|{}|{}|{}", self.server.to_lowercase(), self.password,
-            self.transport, self.look, self.sni, self.via, self.ip)
+            self.transport, self.look, sni, self.via, self.ip)
     }
 }
 
@@ -301,13 +311,48 @@ pub struct RouterSettings {
     pub adaptive_busy_secs: u32,      // sustained busy seconds before upgrade
     pub adaptive_busy_kbps: u32,      // legacy busy threshold (kept for old state/pages)
     pub adaptive_busy_conns: u32,     // legacy busy conns (no longer decides tiers)
-    /// Bandwidth unit for on-demand tiers: sustained rate above this
-    /// KiB/s may use a 2nd path; higher tiers scale from it
-    /// (2 MiB/s -> 3, 5 -> 4, 10 -> 5 at the 512 default).
+    /// Legacy mirror of the first entry in
+    /// `adaptive_path_tiers_kbps`, kept so old cached pages and
+    /// old state files keep working.
     pub adaptive_path_kbps: u32,
+    /// Per-tier sustained-bandwidth thresholds in KiB/s for using
+    /// 2, 3, 4, 5, 6, 7 and 8 paths respectively. Each entry is
+    /// independently editable; entries must strictly increase.
+    /// Empty in pre-tier state files: sanitize derives them from
+    /// `adaptive_path_kbps` at the original fixed ratios. The
+    /// field-level default must stay empty (not the struct
+    /// default) so migration can tell old state from new.
+    #[serde(default)]
+    pub adaptive_path_tiers_kbps: Vec<u32>,
     pub adaptive_cooldown_secs: u32,  // min seconds between switches
 }
+pub const DEFAULT_ADAPTIVE_PATH_TIERS_KBPS: [u32; 7] =
+    [512, 2048, 5120, 10240, 16384, 24576, 32768];
+/// Original fixed ratios relative to the 2-path threshold, used
+/// only to migrate state files that predate per-tier thresholds.
+pub const ADAPTIVE_PATH_TIER_RATIOS: [u32; 7] = [1, 4, 10, 20, 32, 48, 64];
+pub fn derive_adaptive_path_tiers_kbps(base_kbps: u32) -> Vec<u32> {
+    let base = base_kbps.clamp(1, 1_000_000) as u64;
+    ADAPTIVE_PATH_TIER_RATIOS.iter()
+        .map(|r| (base * *r as u64).min(u32::MAX as u64) as u32)
+        .collect()
+}
+pub fn valid_adaptive_path_tiers_kbps(tiers: &[u32]) -> bool {
+    tiers.len() == 7
+        && tiers.iter().all(|v| (1..=100_000_000).contains(v))
+        && tiers.windows(2).all(|w| w[0] < w[1])
+}
 impl RouterSettings {
+    /// Effective per-tier thresholds: the saved list when valid,
+    /// otherwise derived from the legacy 2-path value (pre-tier
+    /// state that has not been through sanitize yet).
+    pub fn adaptive_tiers_kbps(&self) -> Vec<u32> {
+        if valid_adaptive_path_tiers_kbps(&self.adaptive_path_tiers_kbps) {
+            self.adaptive_path_tiers_kbps.clone()
+        } else {
+            derive_adaptive_path_tiers_kbps(self.adaptive_path_kbps)
+        }
+    }
     /// Address TsuRouter itself dials to reach the Concord controller.
     /// The controller normally binds 0.0.0.0/[::] for zashboard on the LAN;
     /// dialing the unspecified address is not portable, so use loopback.
@@ -345,6 +390,7 @@ impl Default for RouterSettings {
         adaptive_paths: true, adaptive_idle_paths: 1, adaptive_busy_paths: 0,
         adaptive_idle_mins: 2, adaptive_busy_secs: 15, adaptive_busy_kbps: 256,
         adaptive_busy_conns: 4, adaptive_path_kbps: 512,
+        adaptive_path_tiers_kbps: DEFAULT_ADAPTIVE_PATH_TIERS_KBPS.to_vec(),
         adaptive_cooldown_secs: 30,
     } }
 }
@@ -434,7 +480,13 @@ impl AppState {
             || st.adaptive_cooldown_secs > 86400
             || st.adaptive_busy_kbps == 0 || st.adaptive_busy_conns == 0
             || st.adaptive_path_kbps == 0 || st.adaptive_path_kbps > 1_000_000 {
-            return Err("自适应 paths 参数超出范围（升 2 条带宽阈值须在 1-1000000 KiB/s，其余参数不能为 0）".into());
+            return Err("自适应 paths 参数超出范围（其余参数不能为 0）".into());
+        }
+        // Empty = pre-tier state, derived from adaptive_path_kbps
+        // by sanitize; a non-empty list must be complete/increasing.
+        if !st.adaptive_path_tiers_kbps.is_empty()
+            && !valid_adaptive_path_tiers_kbps(&st.adaptive_path_tiers_kbps) {
+            return Err("自适应 paths 升档阈值须为 7 档（升 2-8 条）、每档 1-100000000 KiB/s 且严格递增".into());
         }
         if st.yamabiko_idle_sleep_mins > 1440 {
             return Err("空闲回收分钟必须在 0-1440（0=永不休眠）".into());
@@ -868,6 +920,26 @@ mod tests {
         // Dangling active profile is still an error, not an exemption.
         st.active_profile_id = Some("missing".into());
         assert!(st.validate().unwrap_err().contains("不存在"));
+    }
+    #[test]
+    fn adaptive_path_tiers_derive_and_validate() {
+        // Pre-tier state: only the 2-path value, tiers derive at
+        // the original ratios (768 -> 768/3072/7680/...).
+        let st: AppState = serde_json::from_value(serde_json::json!({
+            "settings": {"adaptivePathKbps": 768},
+        })).unwrap();
+        assert!(st.settings.adaptive_path_tiers_kbps.is_empty());
+        assert_eq!(st.settings.adaptive_tiers_kbps(),
+            vec![768, 3072, 7680, 15360, 24576, 36864, 49152]);
+        assert!(st.validate().is_ok(), "{:?}", st.validate());
+        // Custom tiers must strictly increase.
+        let mut st = AppState::default();
+        st.settings.adaptive_path_tiers_kbps =
+            vec![512, 2048, 2048, 10240, 16384, 24576, 32768];
+        assert!(st.validate().unwrap_err().contains("严格递增"));
+        st.settings.adaptive_path_tiers_kbps =
+            vec![100, 200, 300, 400, 500, 600, 700];
+        assert!(st.validate().is_ok(), "{:?}", st.validate());
     }
     #[test]
     fn legacy_enum_case_and_url_scheme_normalized() {
